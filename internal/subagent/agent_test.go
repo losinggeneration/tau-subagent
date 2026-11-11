@@ -64,3 +64,33 @@ func TestAgentDefinitions(t *testing.T) {
 		t.Fatal("mismatched name accepted")
 	}
 }
+
+func TestAgentCatalog(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "agents")
+	agents, err := discoverAgents(dir)
+	if err != nil || len(agents) != 0 {
+		t.Fatalf("missing directory isn't an empty catalog: %+v %v", agents, err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("not an agent"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "nested.md"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agents, err = discoverAgents(dir)
+	if err != nil || len(agents) != 0 {
+		t.Fatalf("catalog included non-definitions: %+v %v", agents, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.md"), []byte("broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := discoverAgents(dir); err == nil {
+		t.Fatal("invalid configured agent silently omitted")
+	}
+	if _, err := LoadAgent(dir, "general"); err == nil || !strings.Contains(err.Error(), "bad") {
+		t.Fatalf("unknown-agent recovery hides invalid definition: %v", err)
+	}
+}

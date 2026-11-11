@@ -29,16 +29,62 @@ type Agent struct {
 	Prompt       string   `yaml:"-"`
 }
 
+var errUnknownAgent = errors.New("unknown agent")
+
 var agentName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 // LoadAgent reads dir/<name>.md. The name can't contain a path.
 func LoadAgent(dir, name string) (Agent, error) {
+	a, err := loadAgent(dir, name)
+	if errors.Is(err, errUnknownAgent) {
+		agents, listErr := discoverAgents(dir)
+		if listErr != nil {
+			return Agent{}, errors.Join(err, listErr)
+		}
+		names := make([]string, len(agents))
+		for i, a := range agents {
+			names[i] = a.Name
+		}
+		available := strings.Join(names, ", ")
+		if available == "" {
+			available = "none configured"
+		}
+		return Agent{}, fmt.Errorf("%w; available agents: %s", err, available)
+	}
+	return a, err
+}
+
+// discoverAgents reads the same validated user definitions used for execution.
+// A missing directory is an empty catalog; malformed definitions are explicit.
+func discoverAgents(dir string) ([]Agent, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list agents: %w", err)
+	}
+	var agents []Agent
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		a, err := loadAgent(dir, strings.TrimSuffix(entry.Name(), ".md"))
+		if err != nil {
+			return nil, err
+		}
+		agents = append(agents, a)
+	}
+	return agents, nil
+}
+
+func loadAgent(dir, name string) (Agent, error) {
 	if !agentName.MatchString(name) {
 		return Agent{}, fmt.Errorf("invalid agent name %q", name)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, name+".md"))
 	if errors.Is(err, os.ErrNotExist) {
-		return Agent{}, fmt.Errorf("unknown agent %q", name)
+		return Agent{}, fmt.Errorf("%w %q", errUnknownAgent, name)
 	}
 	if err != nil {
 		return Agent{}, fmt.Errorf("read agent %q: %w", name, err)

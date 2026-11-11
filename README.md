@@ -68,6 +68,11 @@ optional. Unknown fields, tools, wildcard selections, and tool modifiers are
 rejected. Supported tools are `read`, `write`, `edit`, `bash`, `grep`, `find`, and
 `ls`. Project-owned agent definitions aren't loaded.
 
+Delegation tool schemas advertise configured agent names and descriptions; there
+are no built-in names such as `general`. After adding or changing definitions,
+run `/reload tau-subagent` to refresh the host's cached tool schemas. Unknown-agent
+errors also list available names. Malformed definitions fail registration explicitly.
+
 The parent model can call the `subagent` tool:
 
 ```json

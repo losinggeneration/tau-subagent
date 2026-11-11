@@ -223,3 +223,21 @@ the previously recorded unrelated provider-registry pollution; focused repeats
 avoid claiming that broader gate. Plugin tests, race ×20, vet, lint and build
 pass. Workflow scripts, worktrees, budgets and richer UI are conditional extras,
 not missing acceptance criteria. No resumable-child feature was added.
+
+## Agent discovery regression
+
+The live parent initially guessed `general` because registration described
+`agent` only as a string. `TestRegistrationAdvertisesConfiguredAgents` first
+failed on that unconstrained schema. Both single and parallel registration now
+advertise the validated user definitions as an enum, with name/description
+metadata. Unknown-agent errors list available names. Missing directories report
+no configured agents rather than implying a built-in default; malformed agent
+files fail registration explicitly. New definitions appear on registration
+refresh (reload the plugin to refresh the host's cached tool schema).
+
+Tests, race ×20, vet, lint, build and all 14 executable checks passed. The updated
+binary was atomically copied into `~/.tau/agent/extensions/tau-subagent/`. A live
+MiniMax parent given the original generic request selected `researcher` on its
+first call without filesystem discovery, and the child returned `hi`. The first
+verification script inspected `args` instead of the host event's `input` field;
+the corrected assertion and a fresh live run passed.

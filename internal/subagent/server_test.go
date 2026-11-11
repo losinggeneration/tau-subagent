@@ -681,3 +681,60 @@ func TestBackgroundParallelReturnsIndependentManagementHandles(t *testing.T) {
 		}
 	}
 }
+
+func TestRegistrationAdvertisesConfiguredAgents(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "researcher.md"), []byte(validAgent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(nil, dir, nil)
+	regs, err := server.ListRegistrations(t.Context(), &proto.ListRegistrationsRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range regs.Tools {
+		if tool.Name == "subagent_run" {
+			continue
+		}
+		var properties map[string]any
+		if err := json.Unmarshal([]byte(tool.Parameters["properties"]), &properties); err != nil {
+			t.Fatal(err)
+		}
+		if tool.Name == "subagent_parallel" {
+			properties = properties["tasks"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
+		}
+		field := properties["agent"].(map[string]any)
+		choices, _ := field["enum"].([]any)
+		if len(choices) != 1 || choices[0] != "researcher" {
+			t.Fatalf("%s leaves the model guessing agent names: %+v", tool.Name, field)
+		}
+		if !strings.Contains(fmt.Sprint(field["description"]), "Read source files") {
+			t.Fatalf("agent purpose missing: %+v", field)
+		}
+	}
+	_, err = LoadAgent(dir, "general")
+	if err == nil || !strings.Contains(err.Error(), "available agents: researcher") {
+		t.Fatalf("unknown-agent error doesn't help recovery: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "reviewer.md"), []byte(strings.ReplaceAll(validAgent, "researcher", "reviewer")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	regs, err = server.ListRegistrations(t.Context(), &proto.ListRegistrationsRequest{})
+	if err != nil || !strings.Contains(regs.Tools[0].Parameters["properties"], "reviewer") {
+		t.Fatalf("registration refresh omitted new definition: %v %v", regs, err)
+	}
+}
+
+func TestRegistrationWithoutAgentDefinitions(t *testing.T) {
+	server := NewServer(nil, filepath.Join(t.TempDir(), "missing"), nil)
+	regs, err := server.ListRegistrations(t.Context(), &proto.ListRegistrationsRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(regs.Tools[0].Parameters["properties"], "No agents configured") {
+		t.Fatal("empty catalog implies a default agent")
+	}
+	if _, err := LoadAgent(server.agentsDir, "general"); err == nil || !strings.Contains(err.Error(), "none configured") {
+		t.Fatalf("empty-catalog error: %v", err)
+	}
+}

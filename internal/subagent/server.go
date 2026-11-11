@@ -36,15 +36,40 @@ func (s *Server) Initialize(_ context.Context, req *proto.InitRequest) (*proto.I
 
 // ListRegistrations exposes delegation and run management tools.
 func (s *Server) ListRegistrations(context.Context, *proto.ListRegistrationsRequest) (*proto.Registrations, error) {
+	agents, err := discoverAgents(s.agentsDir)
+	if err != nil {
+		return nil, fmt.Errorf("discover registered agents: %w", err)
+	}
+	names := make([]string, 0, len(agents))
+	descriptions := make([]string, 0, len(agents))
+	for _, a := range agents {
+		names = append(names, a.Name)
+		description := a.Name
+		if a.Description != "" {
+			description += ": " + a.Description
+		}
+		descriptions = append(descriptions, description)
+	}
+	field := map[string]any{"type": "string", "description": "Configured agent name. No built-in or default names. Available agents: " + strings.Join(descriptions, "; ")}
+	if len(names) > 0 {
+		field["enum"] = names
+	} else {
+		field["description"] = "No agents configured. Add a user agent definition and reload tau-subagent."
+	}
+	encoded, err := json.Marshal(field)
+	if err != nil {
+		return nil, fmt.Errorf("encode agent catalog: %w", err)
+	}
+	agentSchema := string(encoded)
 	return &proto.Registrations{EventSubscriptions: []string{"session_start", "session_shutdown"}, Tools: []*proto.ToolRegistration{{
 		Name: "subagent", Description: "Delegate to an independent child session, in the foreground or background. The working directory is not a sandbox.",
-		Parameters: map[string]string{"type": "object", "required": `["agent","task","cwd"]`, "additionalProperties": "false", "properties": `{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string","description":"Absolute child working directory."},"background":{"type":"boolean","description":"Return a run ID promptly; retrieve the result explicitly."},"notify":{"type":"boolean","description":"Send one completion message to the originating parent and start or join a turn. Requires background."}}`},
+		Parameters: map[string]string{"type": "object", "required": `["agent","task","cwd"]`, "additionalProperties": "false", "properties": `{"agent":` + agentSchema + `,"task":{"type":"string"},"cwd":{"type":"string","description":"Absolute child working directory."},"background":{"type":"boolean","description":"Return a run ID promptly; retrieve the result explicitly."},"notify":{"type":"boolean","description":"Send one completion message to the originating parent and start or join a turn. Requires background."}}`},
 	}, {
 		Name: "subagent_run", Description: "Query status, retrieve a result, or cancel an originating session's run by ID.",
 		Parameters: map[string]string{"type": "object", "required": `["id","action"]`, "additionalProperties": "false", "properties": `{"id":{"type":"string"},"action":{"type":"string","enum":["status","result","cancel"]}}`},
 	}, {
 		Name: "subagent_parallel", Description: "Delegate 1–16 independent tasks under the same concurrency limit; results keep input order.",
-		Parameters: map[string]string{"type": "object", "required": `["tasks"]`, "additionalProperties": "false", "properties": `{"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["agent","task","cwd"],"additionalProperties":false,"properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"}}}},"background":{"type":"boolean"},"notify":{"type":"boolean","description":"One completion per background child."}}`},
+		Parameters: map[string]string{"type": "object", "required": `["tasks"]`, "additionalProperties": "false", "properties": `{"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["agent","task","cwd"],"additionalProperties":false,"properties":{"agent":` + agentSchema + `,"task":{"type":"string"},"cwd":{"type":"string"}}}},"background":{"type":"boolean"},"notify":{"type":"boolean","description":"One completion per background child."}}`},
 	}}}, nil
 }
 
