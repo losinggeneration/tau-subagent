@@ -47,7 +47,8 @@ func (s *Server) ListRegistrations(context.Context, *proto.ListRegistrationsRequ
 // ExecuteTool runs a single child and reports bounded output and available usage.
 func (s *Server) ExecuteTool(ctx context.Context, call *proto.ToolCall) (*proto.ToolResult, error) {
 	failure := func(err error) (*proto.ToolResult, error) {
-		return &proto.ToolResult{IsError: true, ErrorMessage: truncate(err.Error(), maxProgressBytes)}, nil
+		message := truncate(err.Error(), maxProgressBytes)
+		return &proto.ToolResult{IsError: true, Output: message, ErrorMessage: message}, nil
 	}
 	if call.SessionId == "" {
 		return failure(errors.New("originating session is required"))
@@ -168,6 +169,9 @@ func runResponse(run Run, includeResult bool) (*proto.ToolResult, error) {
 			if response.ErrorMessage == "" {
 				response.ErrorMessage = run.State
 			}
+		}
+		if response.IsError {
+			response.Output = truncate(response.ErrorMessage, maxProgressBytes) + "\n" + response.Output
 		}
 	}
 	return response, nil

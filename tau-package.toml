@@ -1,7 +1,7 @@
 [package]
 name = "tau-subagent"
 version = "0.1.0"
-description = "Foreground delegation to independent Tau SDK sessions."
+description = "Foreground and background delegation to independent Tau SDK sessions."
 
 [plugin]
 api_version = "1"

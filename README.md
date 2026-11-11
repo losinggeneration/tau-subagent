@@ -10,6 +10,14 @@ Use Go 1.26.6 or later. Keep the Tau checkout at `../tau`; the `go.mod`
 replacement uses that checkout instead of a published SDK. The implementation
 was tested against Tau revision `c5bc528cd1ac2b74b1da431b622f033eceea3ae6`.
 
+**Host compatibility blocker:** at that revision, Tau's native plugin manager
+omits `ToolCall.SessionId`. Delegation therefore returns `originating session
+is required`, even when initialization and lifecycle events carry a session ID.
+The plugin fails closed rather than assigning work to whichever session happens
+to be active. A generic Tau fix must propagate the originating session ID at
+tool-call dispatch, with switch-race tests. Loading the plugin or passing
+`plugin doctor` doesn't establish usable delegation in CLI, RPC, or TUI hosts.
+
 ```sh
 go build -o tau-subagent ./cmd/tau-subagent
 tau plugin doctor ./tau-subagent
@@ -103,10 +111,13 @@ agent prompts, outputs, usage, credentials, and provider error details aren't
 persisted. After restart, unfinished metadata is marked `cancelled` and
 `interrupted`; no goroutine resumes. All restored records report
 `result_unavailable` because results are kept only in memory. A file lock allows
-only one plugin process to own that metadata path; simultaneous instances using
-the same configuration directory, including staged reloads, fail explicitly
-rather than overwrite each other's records. Use separate Tau configuration
-directories for separate plugin instances.
+only one plugin process to own that metadata path. A staged replacement can
+initialize while the previous instance owns it, without reading or writing the
+live snapshot. Its first delegation or management call acquires ownership and
+restores metadata after the previous instance shuts down. Calls while another
+instance owns the file fail explicitly and can be retried; they don't make the
+registry permanently unavailable. Use separate Tau configuration directories
+for simultaneously active plugin instances.
 
 ## Execution behavior
 
@@ -132,6 +143,9 @@ directories for separate plugin instances.
 - Provider and tool failures, caller cancellation, and session or runtime cleanup
   failures make the delegation fail. Tool failures remain failures even if the
   child produces a recovery response. Any available final output is retained.
+  Raw provider error-event diagnostics are withheld because upstream errors can
+  contain credentials or response bodies; the parent receives a generic failure.
+  Model output itself isn't a secret-redaction boundary.
 - Shutdown rejects launches, cancels active and queued work, and joins cooperative
   workers. It reports a timeout rather than a clean shutdown when a dependency
   ignores cancellation. A Go goroutine can't be forcibly terminated.
@@ -157,9 +171,22 @@ Tau's actual SDK session construction, native plugin manager, and in-process
 plugin transport to verify switch-triggered cancellation.
 The standalone SDK probe has been removed.
 
-A built-plugin check with `tau plugin doctor` passed handshake and tool
-registration. Live-provider credential refresh, provider-specific cancellation,
-and progress rendering in each parent host mode still need smoke tests.
+Opt-in smoke tests use the production runner and the built native executable:
+
+```sh
+TAU_SUBAGENT_LIVE_MODEL=openai-codex/gpt-6.1-sol \
+  go test ./internal/subagent -run '^TestLiveProviderSmoke$' -v -count=1
+TAU_SUBAGENT_BINARY="$PWD/tau-subagent" \
+  go test ./internal/subagent -run '^TestBuiltPluginHostSmoke$' -v -count=1
+```
+
+The live check passed with configured credentials: response, six reported usage
+fields, and cancellation settled. It doesn't prove OAuth refresh or other
+providers. The built-plugin check passed load, ownership rejection, and staged
+reload through Tau's actual plugin manager. It deliberately expects the pinned
+host's missing-session-ID rejection, not successful host delegation. The doctor
+check passed handshake and both tool registrations. See [verification status](VERIFICATION.md)
+for acceptance evidence and remaining host-mode checks.
 
 Automatic completion delivery and workflow conveniences aren't implemented.
 Automatic messaging remains gated on session-addressed delivery and tests for

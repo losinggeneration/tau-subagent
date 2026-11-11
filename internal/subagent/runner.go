@@ -30,6 +30,7 @@ type RuntimeOptions func(context.Context, string) (sdk.RuntimeOptions, error)
 // Runner limits child concurrency and owns their shutdown context.
 type Runner struct {
 	options    RuntimeOptions
+	newRuntime func(sdk.RuntimeOptions) (sdk.Runtime, error)
 	slots      chan struct{}
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -48,7 +49,7 @@ func NewRunner(options RuntimeOptions, limit int) (*Runner, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	idle := make(chan struct{})
 	close(idle)
-	return &Runner{options: options, slots: make(chan struct{}, limit), ctx: ctx, cancel: cancel, idle: idle}, nil
+	return &Runner{options: options, newRuntime: sdk.NewRuntime, slots: make(chan struct{}, limit), ctx: ctx, cancel: cancel, idle: idle}, nil
 }
 
 // Request is one delegated task.
@@ -125,9 +126,7 @@ func (r *Runner) Run(ctx context.Context, req Request, progress Progress) (resul
 	defer func() {
 		if closeErr := child.close(); closeErr != nil {
 			err = errors.Join(err, closeErr)
-			r.mu.Lock()
-			r.cleanupErr = errors.Join(r.cleanupErr, closeErr)
-			r.mu.Unlock()
+			r.recordCleanup(closeErr)
 		}
 	}()
 	events, err := child.session.SendText(ctx, req.Task)
@@ -181,6 +180,15 @@ func (c *child) close() error {
 	return err
 }
 
+func (r *Runner) recordCleanup(err error) {
+	if err == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cleanupErr = errors.Join(r.cleanupErr, err)
+}
+
 func (r *Runner) openChild(ctx context.Context, req Request) (*child, error) {
 	if err := req.Agent.validate(); err != nil {
 		return nil, err
@@ -198,7 +206,7 @@ func (r *Runner) openChild(ctx context.Context, req Request) (*child, error) {
 	options.PreloadSkills = nil
 	options.Telemetry = new(false)
 	options.ArtifactLoader = emptyArtifacts{}
-	runtime, err := sdk.NewRuntime(options)
+	runtime, err := r.newRuntime(options)
 	if err != nil {
 		return nil, fmt.Errorf("create child runtime: %w", err)
 	}
@@ -210,7 +218,9 @@ func (r *Runner) openChild(ctx context.Context, req Request) (*child, error) {
 		NoSession: true, ApproveProjectFiles: true,
 	})
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("create child session: %w", err), c.close())
+		closeErr := c.close()
+		r.recordCleanup(closeErr)
+		return nil, errors.Join(fmt.Errorf("create child session: %w", err), closeErr)
 	}
 	return c, nil
 }
@@ -228,7 +238,7 @@ func collect(events <-chan sdk.Event, report func(string)) (result Result, err e
 			}
 		case "error":
 			if err == nil {
-				err = errors.New(truncate(fmt.Sprintf("child failed: %v", payload["message"]), maxProgressBytes))
+				err = errors.New("child provider failed; upstream diagnostic withheld")
 			}
 		case "message_end":
 			if payload["role"] == "assistant" {

@@ -703,3 +703,93 @@ func TestConcurrentForegroundRuns(t *testing.T) {
 		}
 	}
 }
+
+// Opt in with a configured model. This exercises production credential loading;
+// never copy credentials or provider response bodies into test logs.
+func TestLiveProviderSmoke(t *testing.T) {
+	model := os.Getenv("TAU_SUBAGENT_LIVE_MODEL")
+	if model == "" {
+		t.Skip("set TAU_SUBAGENT_LIVE_MODEL to run live provider checks")
+	}
+	originalConfig := os.Getenv("TAU_CONFIG_DIR")
+	t.Cleanup(func() {
+		if originalConfig == "" {
+			if err := os.Unsetenv("TAU_CONFIG_DIR"); err != nil {
+				t.Error(err)
+			}
+		} else if err := os.Setenv("TAU_CONFIG_DIR", originalConfig); err != nil {
+			t.Error(err)
+		}
+	})
+	_, options, cleanup, err := Bootstrap()
+	if err != nil {
+		t.Fatal("live configuration bootstrap failed")
+	}
+	t.Cleanup(func() {
+		if err := cleanup(); err != nil {
+			t.Error("private config cleanup failed")
+		}
+	})
+	runner, err := NewRunner(options, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	defer func() {
+		closeCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		if err := runner.Close(closeCtx); err != nil {
+			t.Error("live runner cleanup failed")
+		}
+	}()
+	req := Request{Agent: Agent{Name: "smoke", Model: model, Tools: []string{"read"}, Prompt: "Follow the task. Do not use tools."}, Task: "Reply only SUBAGENT_SMOKE_OK.", CWD: t.TempDir()}
+	result, err := runner.Run(ctx, req, nil)
+	if err != nil {
+		t.Fatal("live delegation failed; inspect provider configuration without exposing credentials")
+	}
+	if !strings.Contains(result.Output, "SUBAGENT_SMOKE_OK") {
+		t.Fatal("live model did not return smoke marker")
+	}
+	t.Logf("live delegation succeeded; reported usage fields: %d", len(result.Usage))
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	started := make(chan struct{})
+	req.onRunning = func() { close(started) }
+	req.Task = "Write a very long, detailed explanation of how databases work, at least 10000 words."
+	done := make(chan error, 1)
+	go func() { _, err := runner.Run(runCtx, req, nil); done <- err }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("live cancellation run did not start")
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		t.Fatal("live smoke deadline exceeded")
+	}
+	stop()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrCancelled) {
+			t.Fatal("live run did not report cancellation")
+		}
+	case <-ctx.Done():
+		t.Fatal("live cancellation did not settle")
+	}
+	t.Log("live provider cancellation settled")
+}
+
+func TestProviderErrorsAreNotEchoed(t *testing.T) {
+	p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		return nil, errors.New("upstream response included Authorization: Bearer fixture-secret")
+	})
+	runner := fixtureRunner(t, p, 1)
+	_, err := runner.Run(deadline(t), fixtureRequest(t), nil)
+	if err == nil || strings.Contains(err.Error(), "fixture-secret") {
+		t.Fatalf("provider diagnostic escaped into run error: %v", err)
+	}
+}

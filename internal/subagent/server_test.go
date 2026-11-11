@@ -3,6 +3,7 @@ package subagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -300,4 +301,140 @@ func TestSDKParentSwitchCancelsBackground(t *testing.T) {
 	if _, err := s.runs.Launch(ctx, old.ID(), fixtureRequest(t)); err == nil {
 		t.Fatal("old parent launch accepted")
 	}
+}
+
+func TestToolFailuresHaveVisibleOutput(t *testing.T) {
+	response, err := runResponse(Run{ID: "failed", State: "failed", Error: "child tool failed"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !response.IsError || !strings.Contains(response.Output, "child tool failed") {
+		t.Fatalf("host-visible failure lost: %+v", response)
+	}
+}
+
+// Keep real runtime/session construction and event draining; inject only Close
+// failures so the test covers propagation through Run, the registry, and RPCs.
+func TestCleanupFailureThroughPluginLifecycle(t *testing.T) {
+	for _, failCreation := range []bool{false, true} {
+		t.Run(fmt.Sprint(failCreation), func(t *testing.T) {
+			ctx := deadline(t)
+			p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+				return textMessage("completed output"), nil
+			})
+			runner := fixtureRunner(t, p, 1)
+			cause := errors.New("injected runtime cleanup failure")
+			runner.newRuntime = func(options sdk.RuntimeOptions) (sdk.Runtime, error) {
+				runtime, err := sdk.NewRuntime(options)
+				if err != nil {
+					return nil, err
+				}
+				return closeFailureRuntime{Runtime: runtime, cause: cause, failCreation: failCreation}, nil
+			}
+			runs, err := NewRuns(runner, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "worker.md"), []byte("---\nmodel: probe/worker\ntools: [read]\n---\nWork."), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			server := NewServer(runs, dir, nil)
+			args, err := json.Marshal(map[string]string{"agent": "worker", "task": "work", "cwd": t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := server.ExecuteTool(ctx, &proto.ToolCall{ToolName: "subagent", SessionId: "parent", Arguments: string(args)})
+			if err != nil || !response.IsError || !strings.Contains(response.Output, cause.Error()) {
+				t.Fatalf("cleanup not visible to parent: %+v %v", response, err)
+			}
+			if !failCreation && !strings.Contains(response.Output, "injected session cleanup failure") {
+				t.Fatalf("session cleanup error lost: %+v", response)
+			}
+			var run Run
+			if err := json.Unmarshal([]byte(response.StructuredContent), &run); err != nil {
+				t.Fatal(err)
+			}
+			if run.State != "failed" {
+				t.Fatalf("cleanup reported success: %+v", run)
+			}
+			shutdown, err := server.Shutdown(ctx, &proto.ShutdownRequest{})
+			if err != nil || shutdown.Graceful || !strings.Contains(shutdown.Error, cause.Error()) {
+				t.Fatalf("shutdown lost failure: %+v %v", shutdown, err)
+			}
+			// Fixture cleanup also checks Close: acknowledge the deliberately retained error.
+			runner.mu.Lock()
+			runner.cleanupErr = nil
+			runner.mu.Unlock()
+		})
+	}
+}
+
+type closeFailureRuntime struct {
+	sdk.Runtime
+	cause        error
+	failCreation bool
+}
+
+func (r closeFailureRuntime) Close(ctx context.Context) error {
+	return errors.Join(r.Runtime.Close(ctx), r.cause)
+}
+func (r closeFailureRuntime) NewSession(ctx context.Context, options sdk.SessionOptions) (sdk.Session, error) {
+	if r.failCreation {
+		return nil, errors.New("injected session construction failure")
+	}
+	session, err := r.Runtime.NewSession(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	return closeFailureSession{Session: session}, nil
+}
+
+type closeFailureSession struct{ sdk.Session }
+
+func (s closeFailureSession) Close(ctx context.Context) error {
+	return errors.Join(s.Session.Close(ctx), errors.New("injected session cleanup failure"))
+}
+
+// The pinned Tau manager omits ToolCall.SessionId, even with a session ID
+// provider. Exercise the real executable to preserve fail-closed behavior and
+// distinguish plugin handshake/reload support from usable host delegation.
+func TestBuiltPluginHostSmoke(t *testing.T) {
+	binary := os.Getenv("TAU_SUBAGENT_BINARY")
+	if binary == "" {
+		t.Skip("set TAU_SUBAGENT_BINARY to the built plugin's absolute path")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	config := t.TempDir()
+	t.Setenv("TAU_CONFIG_DIR", config)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	manager := plugins.NewManager(config, nil, nil)
+	manager.SetSessionIDProvider(func() string { return "parent" })
+	manager.AddExtensionPath(filepath.Dir(binary))
+	defer func() {
+		closeCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		if err := manager.Shutdown(closeCtx); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := manager.Load(ctx, binary, filepath.Join(filepath.Dir(binary), "tau-package.toml")); err != nil {
+		t.Fatal(err)
+	}
+	call := func() {
+		response, err := manager.ExecutePluginToolResult(ctx, "subagent", "host-smoke", `{"agent":"worker","task":"smoke","cwd":"/tmp"}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !response.IsError || !strings.Contains(response.Output, "originating session is required") {
+			t.Fatalf("expected explicit ownership rejection from pinned host: %+v", response)
+		}
+	}
+	call()
+	if err := manager.ReloadNamed(ctx, filepath.Base(binary)); err != nil {
+		t.Fatalf("staged executable reload failed: %v", err)
+	}
+	call()
+	t.Log("native subprocess load and staged reload passed; pinned host tool calls rejected because SessionId is absent")
 }

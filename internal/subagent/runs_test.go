@@ -382,8 +382,12 @@ func TestMetadataHasOneOwner(t *testing.T) {
 	})
 	path := filepath.Join(t.TempDir(), "runs.json")
 	r := testRuns(t, fixtureRunner(t, p, 1), path)
-	if _, err := NewRuns(fixtureRunner(t, p, 1), path); err == nil {
-		t.Fatal("two plugins acquired the same run metadata")
+	candidate := testRuns(t, fixtureRunner(t, p, 1), path)
+	if _, err := candidate.Launch(deadline(t), "parent", fixtureRequest(t)); !errors.Is(err, errMetadataOwned) {
+		t.Fatalf("second instance admitted work: %v", err)
+	}
+	if err := candidate.Close(deadline(t)); err != nil {
+		t.Fatal(err)
 	}
 	if err := r.Close(deadline(t)); err != nil {
 		t.Fatal(err)
@@ -460,5 +464,45 @@ func TestBackgroundQueueIsBounded(t *testing.T) {
 	}
 	if _, err := r.Launch(ctx, "parent", req); err == nil {
 		t.Fatal("unbounded background queue")
+	}
+}
+
+func TestStagedReplacementDefersMetadataOwnership(t *testing.T) {
+	ctx := deadline(t)
+	p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		return textMessage("done"), nil
+	})
+	path := filepath.Join(t.TempDir(), "runs.json")
+	original := testRuns(t, fixtureRunner(t, p, 1), path)
+	previous, err := original.Foreground(ctx, "parent", fixtureRequest(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := NewRuns(fixtureRunner(t, p, 1), path)
+	if err != nil {
+		t.Fatalf("staged startup must not compete with original: %v", err)
+	}
+	defer func() {
+		if err := candidate.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	candidate.ParentEvent("session_start", "parent")
+	if err := os.WriteFile(path, []byte("invalid transient snapshot"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := candidate.Launch(ctx, "parent", fixtureRequest(t)); !errors.Is(err, errMetadataOwned) {
+		t.Fatalf("standby read live metadata: %v", err)
+	}
+	if err := original.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	run, err := candidate.Foreground(ctx, "parent", fixtureRequest(t), nil)
+	restored, lookupErr := candidate.Lookup("parent", previous.ID)
+	if lookupErr != nil || !restored.ResultUnavailable {
+		t.Fatalf("handoff lost previous metadata: %+v %v", restored, lookupErr)
+	}
+	if err != nil || run.State != "succeeded" {
+		t.Fatalf("replacement failed after handoff: %+v %v", run, err)
 	}
 }

@@ -19,6 +19,8 @@ import (
 const maxRuns = 128
 const maxQueued = 64
 
+var errMetadataOwned = errors.New("run metadata is owned by another plugin instance; retry after it shuts down")
+
 // Run records ownership and state without retaining the task or agent prompt.
 type Run struct {
 	ID                string `json:"id"`
@@ -61,6 +63,7 @@ type Runs struct {
 	closeErr       error
 	closeFinished  bool
 	fileLock       *flock.Flock
+	metadataOwned  bool
 }
 
 // NewRuns restores metadata and starts a bounded background worker group.
@@ -74,12 +77,9 @@ func NewRuns(runner *Runner, path string) (*Runs, error) {
 			return nil, fmt.Errorf("create run directory: %w", err)
 		}
 		r.fileLock = flock.New(path + ".lock")
-		locked, err := r.fileLock.TryLock()
-		if err != nil || !locked {
-			cancel()
-			return nil, errors.Join(errors.New("run metadata already owned or unavailable"), err, r.fileLock.Close())
-		}
-		if err := r.restore(); err != nil {
+		// Tau stages a replacement before shutting down the previous instance.
+		// Stand by without reading or writing its metadata until the first call.
+		if err := r.acquireMetadataLocked(); err != nil && !errors.Is(err, errMetadataOwned) {
 			cancel()
 			return nil, errors.Join(err, r.fileLock.Close())
 		}
@@ -104,8 +104,30 @@ func NewRuns(runner *Runner, path string) (*Runs, error) {
 	return r, nil
 }
 
+// acquireMetadataLocked restores only after exclusive ownership is obtained.
+// A staged or simultaneous instance must not observe a live owner's snapshot.
+func (r *Runs) acquireMetadataLocked() error {
+	if r.path == "" || r.metadataOwned || r.closed {
+		return nil
+	}
+	locked, err := r.fileLock.TryLock()
+	if err != nil {
+		return fmt.Errorf("lock run metadata: %w", err)
+	}
+	if !locked {
+		return errMetadataOwned
+	}
+	if err := r.restore(); err != nil {
+		clear(r.entries)
+		r.order = nil
+		return errors.Join(err, r.fileLock.Unlock())
+	}
+	r.metadataOwned = true
+	return nil
+}
+
 func (r *Runs) saveLocked() error {
-	if r.path == "" {
+	if r.path == "" || !r.metadataOwned {
 		return nil
 	}
 	saved := make([]Run, 0, len(r.order))
@@ -166,6 +188,9 @@ func (r *Runs) admit(ctx context.Context, parent string, req Request, background
 		return nil, errors.New("originating session is no longer active")
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := r.acquireMetadataLocked(); err != nil {
 		return nil, err
 	}
 	if background && len(r.queue) == cap(r.queue) {
@@ -295,6 +320,9 @@ func (r *Runs) execute(entry *runEntry, progress Progress) {
 func (r *Runs) Lookup(parent, id string) (Run, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := r.acquireMetadataLocked(); err != nil {
+		return Run{}, err
+	}
 	entry := r.entries[id]
 	if entry == nil || entry.Parent != parent {
 		return Run{}, errors.New("run not found for originating session")
@@ -308,6 +336,10 @@ func (r *Runs) Cancel(parent, id string) (Run, error) {
 	if r.closed {
 		r.mu.Unlock()
 		return Run{}, errors.New("run registry is shut down")
+	}
+	if err := r.acquireMetadataLocked(); err != nil {
+		r.mu.Unlock()
+		return Run{}, err
 	}
 	entry := r.entries[id]
 	if entry == nil || entry.Parent != parent {
