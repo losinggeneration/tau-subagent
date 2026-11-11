@@ -1,0 +1,16 @@
+[package]
+name = "tau-subagent"
+version = "0.1.0"
+description = "Foreground delegation to independent Tau SDK sessions."
+
+[plugin]
+api_version = "1"
+tool_prefix = ""
+
+[run]
+command = "./tau-subagent"
+
+[failure]
+init_timeout = 10
+exec_timeout = 900
+on_event_timeout = 5

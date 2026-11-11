@@ -1,0 +1,465 @@
+package subagent
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+
+	"maps"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"github.com/gofrs/flock"
+)
+
+const maxRuns = 128
+const maxQueued = 64
+
+// Run records ownership and state without retaining the task or agent prompt.
+type Run struct {
+	ID                string `json:"id"`
+	Parent            string `json:"parent"`
+	Agent             string `json:"agent"`
+	State             string `json:"state"`
+	Error             string `json:"error,omitempty"`
+	Result            Result `json:"result"`
+	Interrupted       bool   `json:"interrupted,omitempty"`
+	ResultUnavailable bool   `json:"result_unavailable,omitempty"`
+}
+
+type runEntry struct {
+	Run
+	ctx       context.Context
+	cancel    context.CancelFunc
+	req       Request
+	executing bool
+	settled   bool
+}
+
+// Runs owns background workers and the bounded run registry. All execution,
+// including foreground calls, uses the runner's shared semaphore.
+type Runs struct {
+	mu             sync.Mutex
+	runner         *Runner
+	entries        map[string]*runEntry
+	order          []string
+	queue          chan *runEntry
+	ctx            context.Context
+	cancel         context.CancelFunc
+	done           chan struct{}
+	activeParent   string
+	parentKnown    bool
+	closed         bool
+	path           string
+	foreground     int
+	foregroundIdle chan struct{}
+	storageErr     error
+	closeErr       error
+	closeFinished  bool
+	fileLock       *flock.Flock
+}
+
+// NewRuns restores metadata and starts a bounded background worker group.
+// An empty path disables persistence. Outputs and usage are never persisted.
+func NewRuns(runner *Runner, path string) (*Runs, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &Runs{runner: runner, entries: make(map[string]*runEntry), queue: make(chan *runEntry, maxQueued), ctx: ctx, cancel: cancel, done: make(chan struct{}), path: path}
+	if path != "" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			cancel()
+			return nil, fmt.Errorf("create run directory: %w", err)
+		}
+		r.fileLock = flock.New(path + ".lock")
+		locked, err := r.fileLock.TryLock()
+		if err != nil || !locked {
+			cancel()
+			return nil, errors.Join(errors.New("run metadata already owned or unavailable"), err, r.fileLock.Close())
+		}
+		if err := r.restore(); err != nil {
+			cancel()
+			return nil, errors.Join(err, r.fileLock.Close())
+		}
+	}
+
+	r.foregroundIdle = make(chan struct{})
+	close(r.foregroundIdle)
+	var wg sync.WaitGroup
+	for range cap(runner.slots) {
+		wg.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case entry := <-r.queue:
+					r.execute(entry, nil)
+				}
+			}
+		})
+	}
+	go func() { wg.Wait(); close(r.done) }()
+	return r, nil
+}
+
+func (r *Runs) saveLocked() error {
+	if r.path == "" {
+		return nil
+	}
+	saved := make([]Run, 0, len(r.order))
+	for _, id := range r.order {
+		run := r.entries[id].Run
+		// Only identity and lifecycle survive a restart, not model-generated data.
+		run.Result = Result{}
+		run.Error = ""
+		run.ResultUnavailable = true
+		saved = append(saved, run)
+	}
+	data, err := json.Marshal(saved)
+	if err != nil {
+		return fmt.Errorf("encode run metadata: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(r.path), 0o700); err != nil {
+		return fmt.Errorf("create metadata directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(r.path), ".runs-*")
+	if err != nil {
+		return fmt.Errorf("create metadata file: %w", err)
+	}
+	name := tmp.Name()
+	if _, err = tmp.Write(data); err != nil {
+		err = errors.Join(err, tmp.Close())
+	} else {
+		err = tmp.Close()
+	}
+	if err == nil {
+		err = os.Rename(name, r.path)
+	}
+	if err != nil {
+		return errors.Join(fmt.Errorf("write run metadata: %w", err), os.Remove(name))
+	}
+	return nil
+}
+
+func terminal(state string) bool {
+	return state == "succeeded" || state == "failed" || state == "cancelled"
+}
+
+func (r *Runs) admit(ctx context.Context, parent string, req Request, background bool) (*runEntry, error) {
+	if err := req.Agent.validate(); err != nil {
+		return nil, err
+	}
+	if err := validateRequest(req); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, errors.New("run registry is shut down")
+	}
+	if r.storageErr != nil {
+		return nil, fmt.Errorf("run metadata unavailable: %w", r.storageErr)
+	}
+	if parent == "" || r.parentKnown && r.activeParent != parent {
+		return nil, errors.New("originating session is no longer active")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if background && len(r.queue) == cap(r.queue) {
+		return nil, errors.New("background queue is full")
+	}
+	if len(r.entries) == maxRuns {
+		evicted := false
+		for i, id := range r.order {
+			if r.entries[id].settled {
+				delete(r.entries, id)
+				r.order = append(r.order[:i], r.order[i+1:]...)
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			return nil, errors.New("run registry is full")
+		}
+	}
+	if !r.parentKnown {
+		r.activeParent = parent
+		r.parentKnown = true
+	}
+	base := ctx
+	if background {
+		base = r.ctx
+	}
+	runCtx, cancel := context.WithCancel(base)
+	entry := &runEntry{Run: Run{ID: rand.Text(), Parent: parent, Agent: req.Agent.Name, State: "queued"}, ctx: runCtx, cancel: cancel, req: req}
+	r.entries[entry.ID] = entry
+	r.order = append(r.order, entry.ID)
+	if err := r.saveLocked(); err != nil {
+		delete(r.entries, entry.ID)
+		r.order = r.order[:len(r.order)-1]
+		cancel()
+		r.storageErr = err
+		return nil, err
+	}
+	if background {
+		r.queue <- entry
+	} else {
+		if r.foreground == 0 {
+			r.foregroundIdle = make(chan struct{})
+		}
+		r.foreground++
+	}
+	return entry, nil
+}
+
+// Launch returns before provider work finishes and doesn't retain the RPC context.
+func (r *Runs) Launch(ctx context.Context, parent string, req Request) (Run, error) {
+	entry, err := r.admit(ctx, parent, req, true)
+	if err != nil {
+		return Run{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return snapshot(entry), nil
+}
+
+// Foreground registers and executes a caller-owned run.
+func (r *Runs) Foreground(ctx context.Context, parent string, req Request, progress Progress) (Run, error) {
+	entry, err := r.admit(ctx, parent, req, false)
+	if err != nil {
+		return Run{}, err
+	}
+	defer func() {
+		r.mu.Lock()
+		r.foreground--
+		if r.foreground == 0 {
+			close(r.foregroundIdle)
+		}
+		r.mu.Unlock()
+	}()
+	r.execute(entry, progress)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return snapshot(entry), nil
+}
+
+func (r *Runs) execute(entry *runEntry, progress Progress) {
+	r.mu.Lock()
+	if terminal(entry.State) {
+		r.mu.Unlock()
+		return
+	}
+	entry.executing = true
+	req := entry.req
+	req.onRunning = func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if !terminal(entry.State) {
+			entry.State = "running"
+			if err := r.saveLocked(); err != nil {
+				r.storageErr = err
+				entry.cancel()
+			}
+		}
+	}
+	r.mu.Unlock()
+	result, err := r.runner.Run(entry.ctx, req, progress)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry.settled = true
+	entry.Result = result
+	if entry.ctx.Err() != nil || errors.Is(err, ErrCancelled) {
+		entry.State = "cancelled"
+	} else if err != nil {
+		entry.State = "failed"
+	} else {
+		entry.State = "succeeded"
+	}
+	if err != nil {
+		entry.Error = truncate(err.Error(), maxProgressBytes)
+	}
+	entry.cancel()
+	entry.req = Request{}
+	if saveErr := r.saveLocked(); saveErr != nil {
+		r.storageErr = saveErr
+		entry.State = "failed"
+		entry.Error = "failed to persist run metadata"
+	}
+}
+
+// Lookup returns a snapshot only to the originating parent. It remains available
+// after a switch but is never pushed into the replacement conversation.
+func (r *Runs) Lookup(parent, id string) (Run, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry := r.entries[id]
+	if entry == nil || entry.Parent != parent {
+		return Run{}, errors.New("run not found for originating session")
+	}
+	return snapshot(entry), nil
+}
+
+// Cancel requests cancellation; running remains running until cleanup settles.
+func (r *Runs) Cancel(parent, id string) (Run, error) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return Run{}, errors.New("run registry is shut down")
+	}
+	entry := r.entries[id]
+	if entry == nil || entry.Parent != parent {
+		r.mu.Unlock()
+		return Run{}, errors.New("run not found for originating session")
+	}
+	if !terminal(entry.State) {
+		entry.cancel()
+		if !entry.executing {
+			entry.State = "cancelled"
+			entry.settled = true
+			entry.req = Request{}
+		}
+	}
+	if err := r.saveLocked(); err != nil {
+		r.storageErr = err
+		r.mu.Unlock()
+		return Run{}, err
+	}
+	r.mu.Unlock()
+	return r.Lookup(parent, id)
+}
+
+// ParentEvent applies lifecycle changes atomically with run admission. A new
+// session_start may precede the old session_shutdown in Tau's switch path.
+func (r *Runs) ParentEvent(name, parent string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	switch name {
+	case "session_start":
+		r.activeParent = parent
+		r.parentKnown = true
+		for _, entry := range r.entries {
+			if entry.Parent != parent && !terminal(entry.State) {
+				entry.cancel()
+				if !entry.executing {
+					entry.State = "cancelled"
+					entry.settled = true
+					entry.req = Request{}
+				}
+			}
+		}
+	case "session_shutdown":
+		r.parentKnown = true
+		if r.activeParent == parent {
+			r.activeParent = ""
+		}
+		for _, entry := range r.entries {
+			if entry.Parent == parent && !terminal(entry.State) {
+				entry.cancel()
+				if !entry.executing {
+					entry.State = "cancelled"
+					entry.settled = true
+					entry.req = Request{}
+				}
+			}
+		}
+	}
+	if err := r.saveLocked(); err != nil {
+		r.storageErr = err
+	}
+}
+
+// Close stops admission, cancels work and joins background workers and children.
+func (r *Runs) Close(ctx context.Context) error {
+	r.mu.Lock()
+	r.closed = true
+	r.cancel()
+	for _, entry := range r.entries {
+		if !terminal(entry.State) {
+			entry.cancel()
+			if !entry.executing {
+				entry.State = "cancelled"
+				entry.settled = true
+				entry.req = Request{}
+			}
+		}
+	}
+	foregroundIdle := r.foregroundIdle
+	r.mu.Unlock()
+	runnerErr := r.runner.Close(ctx)
+	select {
+	case <-r.done:
+	case <-ctx.Done():
+		return errors.Join(runnerErr, fmt.Errorf("join background workers: %w", ctx.Err()))
+	}
+	select {
+	case <-foregroundIdle:
+	case <-ctx.Done():
+		return errors.Join(runnerErr, fmt.Errorf("join foreground runs: %w", ctx.Err()))
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closeFinished {
+		return r.closeErr
+	}
+	saveErr := r.saveLocked()
+	var lockErr error
+	if r.fileLock != nil {
+		lockErr = r.fileLock.Close()
+		r.fileLock = nil
+	}
+	r.closeFinished = true
+	r.closeErr = errors.Join(runnerErr, r.storageErr, saveErr, lockErr)
+	return r.closeErr
+}
+
+func snapshot(entry *runEntry) Run {
+	run := entry.Run
+	run.Result.Usage = maps.Clone(run.Result.Usage)
+	return run
+}
+
+func (r *Runs) restore() error {
+	file, err := os.Open(r.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read run metadata: %w", err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(file, 1<<20+1))
+	if err := errors.Join(readErr, file.Close()); err != nil {
+		return fmt.Errorf("read run metadata: %w", err)
+	}
+	if len(data) > 1<<20 {
+		return errors.New("run metadata exceeds size limit")
+	}
+	var saved []Run
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return fmt.Errorf("decode run metadata: %w", err)
+	}
+	if len(saved) > maxRuns {
+		return errors.New("run metadata exceeds retention limit")
+	}
+	for _, run := range saved {
+		run.Result = Result{}
+		run.ResultUnavailable = true
+		run.Error = ""
+		if run.State == "queued" || run.State == "running" {
+			run.State = "cancelled"
+			run.Interrupted = true
+			run.Error = "interrupted by plugin restart"
+		}
+		if run.ID == "" || run.Parent == "" || !terminal(run.State) || r.entries[run.ID] != nil {
+			return errors.New("invalid saved run metadata")
+		}
+		r.entries[run.ID] = &runEntry{Run: run, settled: true}
+		r.order = append(r.order, run.ID)
+	}
+	return nil
+}

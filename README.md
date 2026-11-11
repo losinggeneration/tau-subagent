@@ -1,0 +1,167 @@
+# Tau subagent
+
+A native Go plugin that delegates foreground and background tasks to independent Tau SDK
+sessions in goroutines. Each child has its own runtime, ephemeral conversation,
+model, prompt, tool selection, working directory, and cancellation context.
+
+## Build and load
+
+Use Go 1.26.6 or later. Keep the Tau checkout at `../tau`; the `go.mod`
+replacement uses that checkout instead of a published SDK. The implementation
+was tested against Tau revision `c5bc528cd1ac2b74b1da431b622f033eceea3ae6`.
+
+```sh
+go build -o tau-subagent ./cmd/tau-subagent
+tau plugin doctor ./tau-subagent
+tau --extension /absolute/path/to/tau-subagent
+```
+
+Keep `tau-package.toml` next to the executable. The manifest sets the foreground
+RPC timeout to 900 seconds. The handler limits queueing plus execution to 14
+minutes, leaving time for cleanup.
+
+Tau depends on `github.com/losinggeneration/claude-agent-sdk-go`. If module
+resolution fails at the public checksum database, use your authorized Git
+access and a command-scoped private-module setting:
+
+```sh
+GOPRIVATE=github.com/losinggeneration/* go mod tidy
+```
+
+## Define an agent
+
+Create `researcher.md` in your Tau configuration directory's `agents` directory
+(`$TAU_CONFIG_DIR/agents`, or `~/.tau/agent/agents` by default):
+
+```markdown
+---
+name: researcher
+description: Inspect source files and summarize findings.
+model: anthropic/claude-sonnet-4-6
+thinking: low
+tools: [read, grep, find, ls]
+---
+Inspect the source relevant to the task. Return findings with file references.
+```
+
+Use an explicit model that your Tau installation supports. Claude subscriptions
+use Tau's `claude-agent` provider, not an impersonated Claude Code API client.
+The plugin uses Tau's credential store and provider resolution.
+
+`model`, a nonempty `tools` list, and a prompt body are required. `name` defaults
+to the filename and must match it if specified. `thinking` and `description` are
+optional. Unknown fields, tools, wildcard selections, and tool modifiers are
+rejected. Supported tools are `read`, `write`, `edit`, `bash`, `grep`, `find`, and
+`ls`. Project-owned agent definitions aren't loaded.
+
+The parent model can call the `subagent` tool:
+
+```json
+{
+  "agent": "researcher",
+  "task": "Explain how this project loads configuration. Cite file paths.",
+  "cwd": "/absolute/path/to/project"
+}
+```
+
+## Manage background runs
+
+Add `"background": true` to a `subagent` call to return a stable run ID without
+waiting for the child. The run uses a plugin-owned context, not the launch RPC
+context. Foreground calls also return a run ID in their structured result.
+
+Use the `subagent_run` tool to inspect or cancel a run:
+
+```json
+{"id": "RUN_ID", "action": "status"}
+```
+
+Use `"action": "result"` for final output and reported usage, or `"action":
+"cancel"` to request cancellation. Result retrieval before completion reports
+that the run hasn't finished. Status and cancellation return lifecycle metadata
+without copying output. States are `queued`, `running`, `succeeded`, `failed`,
+and `cancelled`. Running cancellation settles only after execution and cleanup
+finish.
+
+Only the originating parent session can look up or cancel a run. A parent
+shutdown or a replacement session's start cancels that parent's unfinished work.
+Both lifecycle event orders are covered, including the SDK path where the new
+session starts before the old session closes. Switching back to the originating
+session permits retrieval of its retained results; a replacement conversation
+can't retrieve them. No completion messages or automatic turns are sent.
+
+The registry retains at most 128 runs and evicts the oldest settled run when
+full. If every retained run is active, admission fails. Background work uses a
+64-entry queue and two fixed workers, rather than one goroutine per launch.
+The same two-execution limit applies to foreground and background calls.
+Background runs have no independent timeout: cancel them explicitly or end the
+parent session.
+
+Lifecycle metadata is written atomically to `subagent/runs.json` under the
+original Tau configuration directory, with private file permissions. Tasks,
+agent prompts, outputs, usage, credentials, and provider error details aren't
+persisted. After restart, unfinished metadata is marked `cancelled` and
+`interrupted`; no goroutine resumes. All restored records report
+`result_unavailable` because results are kept only in memory. A file lock allows
+only one plugin process to own that metadata path; simultaneous instances using
+the same configuration directory, including staged reloads, fail explicitly
+rather than overwrite each other's records. Use separate Tau configuration
+directories for separate plugin instances.
+
+## Execution behavior
+
+- At most two children run at once. Foreground requests wait for a slot;
+  background requests queue for a worker. Cancelling queued work doesn't construct a runtime or call a provider.
+- Children don't inherit parent history, unsaved settings, virtual models, or
+  plugins. User settings and models are read explicitly for each child.
+- Child construction disables context-file and skill discovery, appended prompt
+  discovery, and slash commands. Bootstrap redirects implicit SDK configuration
+  discovery to a private temporary directory before starting workers. This
+  prevents MCP server startup. It doesn't change the parent process environment.
+- Proxy settings are applied once at plugin startup. Per-child proxy changes
+  aren't supported. Child configuration never calls `os.Chdir`.
+- Read-only configurations must exclude `write`, `edit`, and `bash`. Working
+  directories and independent histories aren't filesystem or process sandboxes.
+- Progress contains tool names, not tool arguments or output. An eight-entry
+  queue and one-second host delivery deadlines keep slow progress from blocking
+  child event draining. Skipped updates are counted in the structured result.
+- Final output is limited to 64 KiB, with a truncation marker and a structured
+  `truncated` flag. Usage appears only when the SDK emits usage events; an absent
+  cost isn't reported as zero. These limits bound retained plugin output, not
+  the SDK's conversation memory.
+- Provider and tool failures, caller cancellation, and session or runtime cleanup
+  failures make the delegation fail. Tool failures remain failures even if the
+  child produces a recovery response. Any available final output is retained.
+- Shutdown rejects launches, cancels active and queued work, and joins cooperative
+  workers. It reports a timeout rather than a clean shutdown when a dependency
+  ignores cancellation. A Go goroutine can't be forcibly terminated.
+
+## Verify changes
+
+```sh
+go test ./...
+go test -race -count=20 ./...
+go vet ./...
+golangci-lint run ./...
+```
+
+The tests exercise production child construction, the shared runner, and
+native plugin RPCs through an in-process gRPC connection. Fixtures use no live
+provider credentials or child Tau executable. Tests cover concurrent session
+isolation, foreground overlap, cancellation, queueing, failure reporting, bounded
+results, slow progress, usage, cleanup errors, and shutdown timeout reporting.
+Background tests cover launch-RPC independence, shared concurrency, explicit
+retrieval, parent lifecycle ordering, admission/switch races, metadata recovery,
+retention, and concurrent lookup/cancellation/shutdown. An integration test uses
+Tau's actual SDK session construction, native plugin manager, and in-process
+plugin transport to verify switch-triggered cancellation.
+The standalone SDK probe has been removed.
+
+A built-plugin check with `tau plugin doctor` passed handshake and tool
+registration. Live-provider credential refresh, provider-specific cancellation,
+and progress rendering in each parent host mode still need smoke tests.
+
+Automatic completion delivery and workflow conveniences aren't implemented.
+Automatic messaging remains gated on session-addressed delivery and tests for
+turn admission, rendering, and duplicate delivery in the selected host modes.
+Explicit result retrieval remains the supported completion path.
