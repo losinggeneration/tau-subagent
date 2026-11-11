@@ -6,7 +6,7 @@ require (
 	github.com/gofrs/flock v0.13.0
 	github.com/hashicorp/go-hclog v0.14.1
 	github.com/hashicorp/go-plugin v1.6.0
-	github.com/losinggeneration/tau v0.0.0-20261111191419-51a950ec602a
+	github.com/losinggeneration/tau v0.0.0-20261111231720-3011f23515c6
 	google.golang.org/grpc v1.83.2
 	gopkg.in/yaml.v3 v3.0.1
 )

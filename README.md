@@ -8,7 +8,7 @@ model, prompt, tool selection, working directory, and cancellation context.
 
 Use Go 1.26.6 or later. Keep the Tau checkout at `../tau`; the `go.mod`
 replacement uses that checkout instead of a published SDK. The implementation
-was tested against Tau revision `51a950ec602aedd73f02039380ceb4149d906516`.
+was tested against Tau revision `3011f23515c6bd5a276283eadd6cc0aa6b8b030b`.
 
 Use a Tau host built from that revision or a later revision containing its
 session-attribution, RPC extension/reload, and addressed-completion fixes. Older hosts omit `ToolCall.SessionId`, so delegation
@@ -158,8 +158,13 @@ for simultaneously active plugin instances.
   background requests queue for a worker. Cancelling queued work doesn't construct a runtime or call a provider.
 - Children don't inherit parent history, unsaved settings, virtual models, or
   plugins. User settings and models are read explicitly for each child.
-- Child construction disables context-file and skill discovery, appended prompt
-  discovery, and slash commands. Bootstrap redirects implicit SDK configuration
+- Children load global context instructions from the original Tau config directory
+  and ancestor/project/local context instructions for their own `cwd`, using Tau's
+  normal `AGENTS.override.md`/`AGENTS.md`/`CLAUDE.md` precedence. Context read errors
+  reject construction before provider work; safety instructions are not silently
+  skipped. Context inclusion is not a guarantee of model compliance or a sandbox.
+- Child construction disables skill discovery, appended prompt discovery, and
+  slash commands. Bootstrap redirects implicit SDK configuration
   discovery to a private temporary directory before starting workers. This
   prevents MCP server startup. It doesn't change the parent process environment.
 - Proxy settings are applied once at plugin startup. Per-child proxy changes

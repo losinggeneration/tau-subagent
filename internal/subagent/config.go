@@ -53,7 +53,7 @@ func Bootstrap() (agentsDir string, options RuntimeOptions, cleanup func() error
 		if err != nil {
 			return sdk.RuntimeOptions{}, fmt.Errorf("load child models: %w", err)
 		}
-		return sdk.RuntimeOptions{Settings: settings, ModelRegistry: registry, CredentialStore: credentials, SessionsDir: filepath.Join(private, "sessions")}, nil
+		return sdk.RuntimeOptions{Settings: settings, ContextFilesDir: config, ModelRegistry: registry, CredentialStore: credentials, SessionsDir: filepath.Join(private, "sessions")}, nil
 	}
 	return filepath.Join(config, "agents"), options, cleanup, nil
 }

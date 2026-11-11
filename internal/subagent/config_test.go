@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -195,4 +196,127 @@ func (t oauthRedirectTransport) RoundTrip(request *http.Request) (*http.Response
 	clone.URL = target
 	clone.Host = target.Host
 	return t.base.RoundTrip(clone)
+}
+
+func TestChildrenLoadGlobalAndProjectSafetyInstructions(t *testing.T) {
+	p := fixture(t, func(_ context.Context, _ *ai.Model, prompt *ai.Context, _ ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		system := ai.CurrentSystemPrompt(prompt.Messages)
+		for _, marker := range []string{"GLOBAL_SAFETY_NEVER_START_DISPLAY_SERVER", "ANCESTOR_SAFETY_POLICY", "PROJECT_SAFETY_POLICY", "LOCAL_SAFETY_POLICY", "Child identity"} {
+			if !strings.Contains(system, marker) {
+				t.Errorf("provider prompt missing %s", marker)
+			}
+		}
+		for _, marker := range []string{"UNSELECTED_CONTEXT_FALLBACK", "IMPLICIT_SYSTEM_PROMPT", "IMPLICIT_APPEND_PROMPT"} {
+			if strings.Contains(system, marker) {
+				t.Errorf("unexpected prompt source: %s", marker)
+			}
+		}
+		return textMessage("instructions loaded"), nil
+	})
+	config := paths.ConfigDir()
+	root := t.TempDir()
+	cwd := filepath.Join(root, "project", "nested")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for file, body := range map[string]string{
+		filepath.Join(config, "AGENTS.md"):          "GLOBAL_SAFETY_NEVER_START_DISPLAY_SERVER",
+		filepath.Join(config, "CLAUDE.md"):          "UNSELECTED_CONTEXT_FALLBACK",
+		filepath.Join(root, "AGENTS.md"):            "ANCESTOR_SAFETY_POLICY",
+		filepath.Join(root, "project", "AGENTS.md"): "PROJECT_SAFETY_POLICY",
+		filepath.Join(cwd, "AGENTS.md"):             "LOCAL_SAFETY_POLICY",
+		filepath.Join(config, "SYSTEM.md"):          "IMPLICIT_SYSTEM_PROMPT",
+		filepath.Join(config, "APPEND_SYSTEM.md"):   "IMPLICIT_APPEND_PROMPT",
+	} {
+		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	models, err := json.Marshal(ai.ModelRegistryFile{Providers: map[string]ai.ModelRegistryProvider{"probe": {API: p.api, Models: []ai.ModelRegistryModel{{ID: "worker", ContextWindow: 128000}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(config, "models.json"), models, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	credentials := store.NewFileBackend(filepath.Join(config, "auth.json"), store.Options{})
+	if err := credentials.Set(t.Context(), "probe", ai.NewAPIKeyCredential("fixture-key")); err != nil {
+		t.Fatal(err)
+	}
+	_, options, cleanup, err := Bootstrap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := cleanup(); err != nil {
+			t.Error(err)
+		}
+	}()
+	runner, err := NewRunner(options, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := runner.Close(deadline(t)); err != nil {
+			t.Error(err)
+		}
+	}()
+	req := Request{Agent: Agent{Name: "worker", Model: "probe/worker", Prompt: "Child identity", Tools: []string{"read"}}, Task: "check instructions", CWD: cwd}
+	for range 2 {
+		result, err := runner.Run(deadline(t), req, nil)
+		if err != nil || result.Output != "instructions loaded" {
+			t.Fatalf("instruction loading: %+v %v", result, err)
+		}
+	}
+}
+
+func TestUnreadableSafetyInstructionsRejectChildBeforeProvider(t *testing.T) {
+	for _, location := range []string{"global", "project"} {
+		t.Run(location, func(t *testing.T) {
+			p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+				t.Error("provider invoked despite unreadable safety instructions")
+				return textMessage("unsafe"), nil
+			})
+			config := paths.ConfigDir()
+			cwd := t.TempDir()
+			models, err := json.Marshal(ai.ModelRegistryFile{Providers: map[string]ai.ModelRegistryProvider{"probe": {API: p.api, Models: []ai.ModelRegistryModel{{ID: "worker", ContextWindow: 128000}}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(config, "models.json"), models, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dir := config
+			if location == "project" {
+				dir = cwd
+			}
+			path := filepath.Join(dir, "AGENTS.md")
+			if err := os.Symlink(path, path); err != nil {
+				t.Fatal(err)
+			}
+			_, options, cleanup, err := Bootstrap()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := cleanup(); err != nil {
+					t.Error(err)
+				}
+			}()
+			runner, err := NewRunner(options, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := runner.Close(deadline(t)); err != nil {
+					t.Error(err)
+				}
+			}()
+			req := fixtureRequest(t)
+			req.CWD = cwd
+			if _, err := runner.Run(deadline(t), req, nil); err == nil || !strings.Contains(err.Error(), "AGENTS.md") {
+				t.Fatalf("unsafe context failure ignored: %v", err)
+			}
+		})
+	}
 }

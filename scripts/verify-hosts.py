@@ -46,6 +46,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             messages = request["messages"]
+            if request["model"] == "child":
+                system = " ".join(str(m.get("content", "")) for m in messages if m["role"] == "system")
+                assert "GLOBAL_SAFETY_CONTEXT_SMOKE" in system, "child lost global safety instructions"
+                assert "PROJECT_SAFETY_CONTEXT_SMOKE" in system, "child lost project safety instructions"
+
             latest = max(i for i, m in enumerate(messages) if m["role"] == "user")
             task = messages[latest]["content"]
             if isinstance(task, list):
@@ -352,6 +357,8 @@ def main():
             (config / "agents").mkdir()
             (config / "agents" / "worker.md").write_text("---\nmodel: smoke/child\ntools: [read]\n---\nInspect the task.\n")
             (config / "models.json").write_text(json.dumps({"providers": {"smoke": {"api": "openai-completions", "baseUrl": f"http://127.0.0.1:{provider.server_port}/v1", "apiKey": "fixture-only", "models": [{"id": name, "contextWindow": 128000, "maxTokens": 1024} for name in ("parent", "child")]}}}))
+            (config / "AGENTS.md").write_text("GLOBAL_SAFETY_CONTEXT_SMOKE: Never start a display server.\n")
+            (cwd / "AGENTS.md").write_text("PROJECT_SAFETY_CONTEXT_SMOKE: Follow project safety instructions.\n")
             (config / "auth.json").write_text("{}")
             (config / "settings.json").write_text(json.dumps({"retry": {"enabled": False}, "defaultProvider": "smoke", "defaultModel": "parent"}))
             env = dict(os.environ, TAU_CONFIG_DIR=str(config), XDG_RUNTIME_DIR=str(config), TERM="xterm-256color", NO_COLOR="1")

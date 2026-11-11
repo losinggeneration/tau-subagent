@@ -46,7 +46,7 @@ were found by running the actual RPC host.
 | Background launch returns independently of execution and launch-RPC cancellation | `TestBackgroundOutlivesLaunchRPC`, `TestBackgroundToolLifecycle` |
 | Parent switch/end cancellation, ownership and switch/admission races | `TestParentLifecycleOrders`, `TestLaunchRacingParentSwitch`, `TestSDKParentSwitchCancelsBackground` |
 | Cooperative shutdown joins; uncooperative shutdown reports timeout | `TestConcurrentShutdownAndLookup`, `TestRunnerShutdownTimeout` |
-| Explicit tool allowlist; read-only selection; no recursive plugin, MCP, or context discovery | `TestAgentDefinitions`, `TestFailuresAreObservable`, `TestBootstrapExcludesImplicitResources` |
+| Explicit tool allowlist; read-only selection; no recursive plugin or MCP discovery; explicit global/project safety context | `TestAgentDefinitions`, `TestFailuresAreObservable`, `TestBootstrapExcludesImplicitResources` |
 | Restart metadata marks interruption and unavailable output; bounded retention and queue | `TestRestartMetadata`, `TestRetentionAndLookupRaces`, `TestBackgroundQueueIsBounded` |
 | Exclusive metadata ownership with safe staged replacement | `TestMetadataHasOneOwner`, `TestStagedReplacementDefersMetadataOwnership` |
 | Concurrent construction, execution, cancellation, lookup and shutdown | Race-enabled suite, repeated 20 times |
@@ -263,3 +263,30 @@ all 14 executable-host checks. The installed extension binary was replaced
 atomically. No additional live-provider call was launched against the shared
 metadata path while the user's existing host may own it; cross-provider behavior
 is verified with production SDK execution and deterministic provider fixtures.
+
+## Safety instruction loading
+
+The earlier isolation policy disabled AGENTS.md as well as implicit executable
+resources. That was incorrect: independent children still need global and
+working-directory safety instructions. Tau revision
+`3011f23515c6bd5a276283eadd6cc0aa6b8b030b` adds an instance-local
+`ContextFilesDir` for global instructions only. Bootstrap supplies the original
+config directory; Runner enables Tau's existing context loader while keeping
+plugins, MCP, skills, project settings, and implicit SYSTEM/APPEND prompts out.
+
+`TestChildrenLoadGlobalAndProjectSafetyInstructions` first failed with all global,
+ancestor, project, and local markers missing from the provider prompt. It now
+asserts every marker on successive children and excludes lower-priority and
+implicit prompt files. `TestUnreadableSafetyInstructionsRejectChildBeforeProvider`
+checks invalid global and project AGENTS.md read paths fail before provider work.
+The SDK regression checks original global context, project context, and prompt
+reload independently of the private config directory.
+
+The executable host script now asserts global and project context markers in
+**every child HTTP request**; all 14 CLI/RPC/PTY checks pass. Full plugin tests,
+race ×20, vet, lint and build pass. Tau full tests/vet/lint and focused context
+races ×10 pass (`tmp/subagent-context-*`). A missing temporary host executable was
+rebuilt by path before rerunning executable checks. No display server or Xvfb was
+started. The installed plugin was atomically replaced. Existing plugin processes
+must be reloaded or restarted to receive this fix. Context inclusion cannot
+ensure obedience by a model; tool permissions remain the enforcement boundary.

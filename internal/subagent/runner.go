@@ -220,7 +220,7 @@ func (r *Runner) openChild(ctx context.Context, req Request) (*child, error) {
 	}
 	options.PluginManager = nil
 	options.CommandRegistry = nil
-	options.NoContextFiles = true
+	options.NoContextFiles = false
 	options.PreloadSkills = nil
 	options.Telemetry = new(false)
 	options.ArtifactLoader = emptyArtifacts{}
