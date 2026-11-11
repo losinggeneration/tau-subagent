@@ -245,3 +245,21 @@ was blocked by the metadata lock held by another active plugin instance. That
 lock failure is not counted as successful execution. The preceding inspected
 live run did return `hi`. Further live checks must use the existing parent or
 wait for its plugin to release metadata ownership.
+
+## Per-call model override
+
+`subagent.model` and each `subagent_parallel.tasks[].model` accept an optional
+fully qualified provider/model override. `TestPerCallModelOverride` first failed
+because the production tool decoder rejected the new `model` field. It now
+checks foreground/background and single/parallel execution through the SDK,
+alternate-provider credential selection, preserved prompt and tool policy, and
+an unchanged default on a subsequent omitted-model call. Registration tests
+assert the advertised model field. Invalid empty, unqualified, whitespace, and
+wrong-type overrides are rejected; an unknown qualified model fails instead of
+silently reverting to the agent default. Provider fallback remains explicit.
+
+Gates passed: full tests, race ×20, vet, lint (0 issues), build, diff check, and
+all 14 executable-host checks. The installed extension binary was replaced
+atomically. No additional live-provider call was launched against the shared
+metadata path while the user's existing host may own it; cross-provider behavior
+is verified with production SDK execution and deterministic provider fixtures.

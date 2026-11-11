@@ -703,6 +703,10 @@ func TestRegistrationAdvertisesConfiguredAgents(t *testing.T) {
 		if tool.Name == "subagent_parallel" {
 			properties = properties["tasks"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
 		}
+		model, ok := properties["model"].(map[string]any)
+		if !ok || model["type"] != "string" || !strings.Contains(fmt.Sprint(model["description"]), "provider/model") {
+			t.Fatalf("model override missing from %s schema: %+v", tool.Name, model)
+		}
 		field := properties["agent"].(map[string]any)
 		choices, _ := field["enum"].([]any)
 		if len(choices) != 1 || choices[0] != "researcher" {
@@ -736,5 +740,135 @@ func TestRegistrationWithoutAgentDefinitions(t *testing.T) {
 	}
 	if _, err := LoadAgent(server.agentsDir, "general"); err == nil || !strings.Contains(err.Error(), "none configured") {
 		t.Fatalf("empty-catalog error: %v", err)
+	}
+}
+
+func TestPerCallModelOverride(t *testing.T) {
+	p := fixture(t, func(_ context.Context, m *ai.Model, prompt *ai.Context, options ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		if m.Provider == "alternate" && options.APIKey != "alternate-key" {
+			t.Error("override didn't select alternate credentials")
+		}
+		if !strings.Contains(ai.CurrentSystemPrompt(prompt.Messages), "Work.") {
+			t.Error("override replaced agent prompt")
+		}
+		for _, tool := range prompt.Tools {
+			if tool.Name != "read" {
+				t.Error("override broadened tools")
+			}
+		}
+		return textMessage(m.Provider + "/" + m.ID), nil
+	})
+	path := filepath.Join(t.TempDir(), "models.json")
+	data, err := json.Marshal(ai.ModelRegistryFile{Providers: map[string]ai.ModelRegistryProvider{
+		"probe":     {API: p.api, Models: []ai.ModelRegistryModel{{ID: "worker", ContextWindow: 128000}}},
+		"alternate": {API: p.api, Models: []ai.ModelRegistryModel{{ID: "replacement", ContextWindow: 128000}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	credentials := credentialStore(t)
+	if err := credentials.Set(t.Context(), "alternate", ai.NewAPIKeyCredential("alternate-key")); err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewRunner(func(context.Context, string) (sdk.RuntimeOptions, error) {
+		registry, err := ai.LoadModelRegistry(path)
+		return sdk.RuntimeOptions{Settings: &ai.Settings{}, ModelRegistry: registry, CredentialStore: credentials, IgnoreEnv: true, Compaction: &sdk.CompactionSettings{Disabled: true}}, err
+	}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "worker.md"), []byte("---\nmodel: probe/worker\ntools: [read]\n---\nWork."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := testServer(t, runner, dir, nil)
+	for _, parallel := range []bool{false, true} {
+		for _, background := range []bool{false, true} {
+			task := map[string]any{"agent": "worker", "task": "identify model", "cwd": t.TempDir(), "model": "alternate/replacement"}
+			args := task
+			tool := "subagent"
+			if parallel {
+				args = map[string]any{"tasks": []any{task}, "background": background}
+				tool = "subagent_parallel"
+			} else {
+				args["background"] = background
+			}
+			encoded, err := json.Marshal(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := server.ExecuteTool(deadline(t), &proto.ToolCall{ToolName: tool, SessionId: "parent", Arguments: string(encoded)})
+			if err != nil || response.IsError {
+				t.Fatalf("override parallel=%t background=%t: %+v %v", parallel, background, response, err)
+			}
+			var run Run
+			if parallel {
+				var items []struct {
+					Run Run `json:"run"`
+				}
+				if err := json.Unmarshal([]byte(response.StructuredContent), &items); err != nil {
+					t.Fatal(err)
+				}
+				run = items[0].Run
+			} else {
+				if err := json.Unmarshal([]byte(response.StructuredContent), &run); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run = waitRun(t, server.runs, "parent", run.ID)
+			if run.State != "succeeded" || run.Result.Output != "alternate/replacement" {
+				t.Fatalf("override didn't reach SDK: %+v", run)
+			}
+		}
+	}
+	args, err := json.Marshal(map[string]string{"agent": "worker", "task": "default", "cwd": t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := server.ExecuteTool(deadline(t), &proto.ToolCall{ToolName: "subagent", SessionId: "parent", Arguments: string(args)})
+	if err != nil || response.IsError || response.Output != "probe/worker" {
+		t.Fatalf("override changed agent default: %+v %v", response, err)
+	}
+}
+
+func TestInvalidPerCallModelOverride(t *testing.T) {
+	p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		t.Error("invalid override called provider")
+		return textMessage("unexpected"), nil
+	})
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "worker.md"), []byte("---\nmodel: probe/worker\ntools: [read]\n---\nWork."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := testServer(t, fixtureRunner(t, p, 2), dir, nil)
+	for _, parallel := range []bool{false, true} {
+		for _, model := range []any{"", "worker", "/worker", "probe/", "probe/worker\n", "probe/worker other", 42} {
+			task := map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "model": model}
+			args := task
+			tool := "subagent"
+			if parallel {
+				args = map[string]any{"tasks": []any{task}}
+				tool = "subagent_parallel"
+			}
+			encoded, err := json.Marshal(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := server.ExecuteTool(deadline(t), &proto.ToolCall{ToolName: tool, SessionId: "parent", Arguments: string(encoded)})
+			if err != nil || !response.IsError {
+				t.Fatalf("invalid model accepted: %v %+v %v", model, response, err)
+			}
+		}
+	}
+	args, err := json.Marshal(map[string]string{"agent": "worker", "task": "work", "cwd": t.TempDir(), "model": "probe/does-not-exist"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := server.ExecuteTool(deadline(t), &proto.ToolCall{ToolName: "subagent", SessionId: "parent", Arguments: string(args)})
+	if err != nil || !response.IsError {
+		t.Fatalf("unknown model silently fell back: %+v %v", response, err)
 	}
 }

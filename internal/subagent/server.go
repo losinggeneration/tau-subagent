@@ -61,15 +61,16 @@ func (s *Server) ListRegistrations(context.Context, *proto.ListRegistrationsRequ
 		return nil, fmt.Errorf("encode agent catalog: %w", err)
 	}
 	agentSchema := string(encoded)
+	modelSchema := `{"type":"string","description":"Optional provider/model override for this child only. Omit to use the agent default; useful when retrying after provider quota exhaustion.","pattern":"^[^/\\s]+/[^\\s]+$"}`
 	return &proto.Registrations{EventSubscriptions: []string{"session_start", "session_shutdown"}, Tools: []*proto.ToolRegistration{{
 		Name: "subagent", Description: "Delegate to an independent child session, in the foreground or background. The working directory is not a sandbox.",
-		Parameters: map[string]string{"type": "object", "required": `["agent","task","cwd"]`, "additionalProperties": "false", "properties": `{"agent":` + agentSchema + `,"task":{"type":"string"},"cwd":{"type":"string","description":"Absolute child working directory."},"background":{"type":"boolean","description":"Return a run ID promptly; retrieve the result explicitly."},"notify":{"type":"boolean","description":"Send one completion message to the originating parent and start or join a turn. Requires background."}}`},
+		Parameters: map[string]string{"type": "object", "required": `["agent","task","cwd"]`, "additionalProperties": "false", "properties": `{"agent":` + agentSchema + `,"model":` + modelSchema + `,"task":{"type":"string"},"cwd":{"type":"string","description":"Absolute child working directory."},"background":{"type":"boolean","description":"Return a run ID promptly; retrieve the result explicitly."},"notify":{"type":"boolean","description":"Send one completion message to the originating parent and start or join a turn. Requires background."}}`},
 	}, {
 		Name: "subagent_run", Description: "Query status, retrieve a result, or cancel an originating session's run by ID.",
 		Parameters: map[string]string{"type": "object", "required": `["id","action"]`, "additionalProperties": "false", "properties": `{"id":{"type":"string"},"action":{"type":"string","enum":["status","result","cancel"]}}`},
 	}, {
 		Name: "subagent_parallel", Description: "Delegate 1–16 independent tasks under the same concurrency limit; results keep input order.",
-		Parameters: map[string]string{"type": "object", "required": `["tasks"]`, "additionalProperties": "false", "properties": `{"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["agent","task","cwd"],"additionalProperties":false,"properties":{"agent":` + agentSchema + `,"task":{"type":"string"},"cwd":{"type":"string"}}}},"background":{"type":"boolean"},"notify":{"type":"boolean","description":"One completion per background child."}}`},
+		Parameters: map[string]string{"type": "object", "required": `["tasks"]`, "additionalProperties": "false", "properties": `{"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["agent","task","cwd"],"additionalProperties":false,"properties":{"agent":` + agentSchema + `,"model":` + modelSchema + `,"task":{"type":"string"},"cwd":{"type":"string"}}}},"background":{"type":"boolean"},"notify":{"type":"boolean","description":"One completion per background child."}}`},
 	}}}, nil
 }
 
@@ -112,16 +113,17 @@ func (s *Server) ExecuteTool(ctx context.Context, call *proto.ToolCall) (*proto.
 		return failure(errors.New("unknown tool"))
 	}
 	var args struct {
-		Agent      string `json:"agent"`
-		Task       string `json:"task"`
-		CWD        string `json:"cwd"`
-		Background bool   `json:"background"`
-		Notify     bool   `json:"notify"`
+		Agent      string  `json:"agent"`
+		Model      *string `json:"model"`
+		Task       string  `json:"task"`
+		CWD        string  `json:"cwd"`
+		Background bool    `json:"background"`
+		Notify     bool    `json:"notify"`
 	}
 	if err := decodeArguments(call.Arguments, &args); err != nil {
 		return failure(err)
 	}
-	a, err := LoadAgent(s.agentsDir, args.Agent)
+	a, err := s.agentForCall(args.Agent, args.Model)
 	if err != nil {
 		return failure(err)
 	}
@@ -227,9 +229,10 @@ func (s *Server) OnEvent(_ context.Context, event *proto.Event) (*proto.EventRes
 func (s *Server) parallel(ctx context.Context, call *proto.ToolCall) (*proto.ToolResult, error) {
 	var args struct {
 		Tasks []struct {
-			Agent string `json:"agent"`
-			Task  string `json:"task"`
-			CWD   string `json:"cwd"`
+			Agent string  `json:"agent"`
+			Model *string `json:"model"`
+			Task  string  `json:"task"`
+			CWD   string  `json:"cwd"`
 		} `json:"tasks"`
 		Background bool `json:"background"`
 		Notify     bool `json:"notify"`
@@ -249,7 +252,7 @@ func (s *Server) parallel(ctx context.Context, call *proto.ToolCall) (*proto.Too
 	}
 	requests := make([]Request, len(args.Tasks))
 	for i, task := range args.Tasks {
-		a, err := LoadAgent(s.agentsDir, task.Agent)
+		a, err := s.agentForCall(task.Agent, task.Model)
 		if err != nil {
 			return failure(err)
 		}
@@ -314,4 +317,21 @@ func (s *Server) parallel(ctx context.Context, call *proto.ToolCall) (*proto.Too
 		return nil, fmt.Errorf("encode parallel results: %w", err)
 	}
 	return &proto.ToolResult{Output: string(encoded), StructuredContent: string(encoded), IsError: failed}, nil
+}
+
+// agentForCall copies the definition before applying an explicit model override.
+// Tau resolves availability and credentials through the ordinary child runtime.
+func (s *Server) agentForCall(name string, model *string) (Agent, error) {
+	a, err := LoadAgent(s.agentsDir, name)
+	if err != nil {
+		return Agent{}, err
+	}
+	if model != nil {
+		provider, id, qualified := strings.Cut(*model, "/")
+		if !qualified || provider == "" || id == "" || strings.ContainsAny(*model, " \t\r\n") {
+			return Agent{}, errors.New("model override must be a nonempty provider/model identifier")
+		}
+		a.Model = *model
+	}
+	return a, nil
 }

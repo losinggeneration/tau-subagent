@@ -83,6 +83,28 @@ The parent model can call the `subagent` tool:
 }
 ```
 
+### Override the model for one call
+
+Set optional `model` to a fully qualified `provider/model` identifier:
+
+```json
+{
+  "agent": "researcher",
+  "model": "openai-codex/gpt-6.1-sol",
+  "task": "Inspect the cancellation logic.",
+  "cwd": "/absolute/path/to/project"
+}
+```
+
+Omit `model` to use the agent definition's default. This also works for background
+calls and for each task in `subagent_parallel`. The override changes only that
+child's model/provider: its prompt, tools, thinking configuration, and on-disk
+definition stay unchanged. Tau resolves the selected provider's credentials
+normally. Empty or unqualified overrides are rejected; unavailable models fail
+explicitly rather than falling back silently. After a quota failure, the parent
+can submit a new call with a different model. This is a new child with the task
+supplied in that call, not a continuation or an automatic retry.
+
 ## Manage background runs
 
 Add `"background": true` to a `subagent` call to return a stable run ID without
