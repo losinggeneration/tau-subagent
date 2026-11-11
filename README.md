@@ -8,10 +8,10 @@ model, prompt, tool selection, working directory, and cancellation context.
 
 Use Go 1.26.6 or later. Keep the Tau checkout at `../tau`; the `go.mod`
 replacement uses that checkout instead of a published SDK. The implementation
-was tested against Tau revision `0f0156ccf040fbd92e27e7f04f9cf0a2c5d716e4`.
+was tested against Tau revision `85505811b644a8c68488ae975304f1ee02536897`.
 
 Use a Tau host built from that revision or a later revision containing its
-session-attribution fix. Older hosts omit `ToolCall.SessionId`, so delegation
+session-attribution and RPC extension/reload fixes. Older hosts omit `ToolCall.SessionId`, so delegation
 fails with `originating session is required`. Rebuilding only this plugin
 doesn't update your installed Tau host. The fix binds SDK tool descriptors to
 their owning session rather than whichever conversation is active at dispatch.
@@ -20,6 +20,14 @@ their owning session rather than whichever conversation is active at dispatch.
 go build -o tau-subagent ./cmd/tau-subagent
 tau plugin doctor ./tau-subagent
 tau --extension /absolute/path/to/tau-subagent
+```
+
+You don't need to install either executable. Build Tau in its own module and run
+it by path:
+
+```sh
+(cd ../tau && go build -o /tmp/tau-subagent-host ./cmd/tau)
+/tmp/tau-subagent-host --extension "$PWD/tau-subagent"
 ```
 
 Keep `tau-package.toml` next to the executable. The manifest sets the foreground
@@ -180,15 +188,41 @@ TAU_SUBAGENT_BINARY="$PWD/tau-subagent" \
   go test ./internal/subagent -run '^TestBuiltPluginHostSmoke$' -v -count=1
 ```
 
-The live check passed with configured credentials: response, six reported usage
-fields, and cancellation settled. It doesn't prove OAuth refresh or other
-providers. The built-plugin check passed live scoped SDK delegation before and
+The live SSE check passed for `openai-codex/gpt-6.1-sol`,
+`minimax/MiniMax-M2.7`, and `zai/glm-4.7`: response, six usage fields, and
+cancellation after upstream response bytes were observed. It forces SSE so the
+HTTP observer can prove the request is in flight. WebSocket cancellation isn't
+covered. `claude-agent/haiku` timed out and remains unverified.
+
+A deterministic test exercises Bootstrap's production OAuth refresh path with
+expired fixture credentials, two concurrent children, one refresh, persistence
+of rotated tokens, and refreshed-token delivery to both children. It redirects
+the token endpoint to loopback; it doesn't rotate your real account's tokens.
+
+The built-plugin check passed live scoped SDK delegation before and
 after staged reload through Tau's actual plugin manager, with parent identity
 preserved. Unscoped calls still fail closed. Without the live-model variable,
 that test checks agent-loading dispatch without making a provider request.
 The doctor check passed handshake and both tool registrations. See
 [verification status](VERIFICATION.md) for acceptance evidence and remaining
 host-mode checks.
+
+Run all host checks without live credentials or installation:
+
+```sh
+python3 scripts/verify-hosts.py \
+  --tau /tmp/tau-subagent-host --plugin "$PWD/tau-subagent"
+```
+
+The script uses Python's standard library, a loopback SSE provider, temporary
+configuration, the actual Tau and plugin executables, and a PTY for TUI checks.
+It checks CLI text/JSON output, JSON/RPC progress, RPC completed background
+result retrieval, foreground interrupt, and background cancel/switch/named
+reload/shutdown. Cancellation checks wait until the provider receives the
+request and verify the HTTP connection closes. The TUI test holds the child
+until progress appears in terminal output, then verifies its final response.
+Text mode prints tool calls and results but doesn't print progress events.
+No display server is required.
 
 Automatic completion delivery and workflow conveniences aren't implemented.
 Automatic messaging remains gated on session-addressed delivery and tests for

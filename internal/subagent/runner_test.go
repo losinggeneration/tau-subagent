@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -730,6 +733,31 @@ func TestLiveProviderSmoke(t *testing.T) {
 			t.Error("private config cleanup failed")
 		}
 	})
+	// Force HTTP streaming so cancellation follows observed response bytes.
+	originalOptions := options
+	options = func(ctx context.Context, cwd string) (sdk.RuntimeOptions, error) {
+		opts, err := originalOptions(ctx, cwd)
+		if err == nil {
+			opts.Settings.Transport = "sse"
+		}
+		return opts, err
+	}
+	observed := make(chan struct{})
+	var armed atomic.Bool
+	var once sync.Once
+	originalClient := http.DefaultClient
+	client := *originalClient
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	client.Transport = observedTransport{base: transport, observed: func() {
+		if armed.Load() {
+			once.Do(func() { close(observed) })
+		}
+	}}
+	http.DefaultClient = &client
+	t.Cleanup(func() { http.DefaultClient = originalClient })
 	runner, err := NewRunner(options, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -754,22 +782,18 @@ func TestLiveProviderSmoke(t *testing.T) {
 	t.Logf("live delegation succeeded; reported usage fields: %d", len(result.Usage))
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	started := make(chan struct{})
-	req.onRunning = func() { close(started) }
+	if strings.HasPrefix(model, "claude-agent/") {
+		t.Log("Claude Agent response checked; in-flight HTTP observer does not cover its subprocess transport")
+		return
+	}
+	armed.Store(true)
 	req.Task = "Write a very long, detailed explanation of how databases work, at least 10000 words."
 	done := make(chan error, 1)
 	go func() { _, err := runner.Run(runCtx, req, nil); done <- err }()
 	select {
-	case <-started:
+	case <-observed:
 	case <-ctx.Done():
-		t.Fatal("live cancellation run did not start")
-	}
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-	case <-ctx.Done():
-		t.Fatal("live smoke deadline exceeded")
+		t.Fatal("live provider did not deliver response bytes before deadline")
 	}
 	stop()
 	select {
@@ -780,7 +804,7 @@ func TestLiveProviderSmoke(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("live cancellation did not settle")
 	}
-	t.Log("live provider cancellation settled")
+	t.Log("live provider cancellation settled after observed upstream response bytes")
 }
 
 func TestProviderErrorsAreNotEchoed(t *testing.T) {
@@ -792,4 +816,30 @@ func TestProviderErrorsAreNotEchoed(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "fixture-secret") {
 		t.Fatalf("provider diagnostic escaped into run error: %v", err)
 	}
+}
+
+type observedTransport struct {
+	base     http.RoundTripper
+	observed func()
+}
+
+func (t observedTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := t.base.RoundTrip(request)
+	if err == nil && response.StatusCode >= 200 && response.StatusCode < 300 {
+		response.Body = observedBody{ReadCloser: response.Body, observed: t.observed}
+	}
+	return response, err
+}
+
+type observedBody struct {
+	io.ReadCloser
+	observed func()
+}
+
+func (b observedBody) Read(buffer []byte) (int, error) {
+	n, err := b.ReadCloser.Read(buffer)
+	if n > 0 {
+		b.observed()
+	}
+	return n, err
 }

@@ -3,7 +3,7 @@
 Steps 1–3 of the implementation plan have deterministic coverage in production
 code. Tau revision `0f0156ccf040fbd92e27e7f04f9cf0a2c5d716e4` fixes the host
 session-attribution blocker. Live delegation through the built native plugin
-and SDK manager passed. CLI, RPC, and TUI rendering still need separate checks.
+and SDK manager passed. CLI text/JSON, RPC lifecycle, and PTY TUI progress/output checks also pass.
 
 ## Host session attribution
 
@@ -24,8 +24,11 @@ and parent identity before and after staged reload. Unscoped calls still return
 
 Older hosts, including `c5bc528cd1ac2b74b1da431b622f033eceea3ae6`, omit the
 session ID and cannot delegate. Build the host from the fixed revision as well
-as rebuilding the plugin. The installed `tau` command was not replaced by this
-change.
+as rebuilding the plugin. No installation is needed. Host checks build Tau from its own module and execute
+the resulting file directly. Revision `85505811b644a8c68488ae975304f1ee02536897`
+also fixes explicit extension discovery in the RPC subcommand and coordinated
+`/reload` forwarding through its command-session adapter. Those two omissions
+were found by running the actual RPC host.
 
 ## Deterministic acceptance evidence
 
@@ -82,12 +85,23 @@ TAU_SUBAGENT_BINARY="$PWD/tau-subagent" \
   go test ./internal/subagent -run '^TestBuiltPluginHostSmoke$' -v -count=1
 ```
 
-The live run loaded configured credentials, returned the expected response,
-reported six usage fields, and settled cancellation. Cancellation is requested
-one second after runner admission; the test doesn't assert that an upstream
-request is already in flight. No credentials or provider response bodies are
-logged. The test doesn't force token refresh, verify billing, or establish
-compatibility with other providers.
+Live SSE checks passed for `openai-codex/gpt-6.1-sol`,
+`minimax/MiniMax-M2.7`, and `zai/glm-4.7`. Each loaded configured credentials,
+returned the smoke response, reported six usage fields, and settled cancellation
+only after response-body bytes were observed at the HTTP transport boundary.
+The test forces SSE; the initial auto-transport Codex attempt used a WebSocket,
+which the HTTP observer couldn't see, and timed out. This isn't a WebSocket
+cancellation assertion. `claude-agent/haiku` timed out before the initial
+response and remains unverified. No provider response bodies or credentials are
+logged. Billing and every configured model aren't checked.
+
+`TestBootstrapRefreshesExpiredOAuthForConcurrentChildren` starts with expired
+fixture credentials and uses Bootstrap's actual file store and OpenAI OAuth
+refresh adapter. The token HTTP endpoint is redirected to loopback, but the
+OAuth request, token parser, per-provider refresh admission, persistence, and
+runtime credential resolution remain production code. Two concurrent children
+receive the refreshed token, exactly one refresh occurs, and a separate store
+reads the rotated credentials. No real account tokens are expired or rotated.
 
 The native subprocess check verifies load, explicit unscoped-call rejection,
 successful live scoped delegation before and after staged reload, parent
@@ -96,13 +110,47 @@ configured credentials and models into an isolated configuration directory;
 no credential values are logged. Without the live-model variable, it verifies
 scoped dispatch reaches agent loading rather than calling a provider.
 
-Successful CLI, RPC, and TUI delegation, progress rendering, and host-mode
-cancellation still need mode-specific checks. No display server or Xvfb is used.
+## Executable host checks
+
+```sh
+(cd ../tau && go build -o /tmp/tau-subagent-host ./cmd/tau)
+go build -o tau-subagent ./cmd/tau-subagent
+python3 scripts/verify-hosts.py \
+  --tau /tmp/tau-subagent-host --plugin "$PWD/tau-subagent"
+```
+
+These checks passed using a local scripted OpenAI-completions SSE provider, the
+real host/plugin executables, isolated temporary configuration, and no live
+credentials:
+
+- CLI text mode renders delegated final output and tool results. It doesn't
+  render progress events, matching its existing event-printer implementation.
+- CLI JSON and RPC emit the child's progress and final result.
+- RPC retrieves successful completed background output by run ID.
+- RPC foreground interrupt and background explicit cancellation close an HTTP
+  request the fixture has already received.
+- RPC parent switching, named plugin reload, and shutdown close that observed
+  child request and persist cancelled metadata. Replacement sessions cannot
+  retrieve the previous parent's result.
+- PTY TUI output contains the child's progress before the fixture releases its
+  final response, and then contains the delegated final result. The fixture
+  answers terminal cursor-position queries without a display server.
+
+The script checks named `/reload tau-subagent` to force replacement. An ordinary
+reload of unchanged binaries doesn't need to restart the plugin or cancel work.
+PTY checks establish emitted terminal text, not pixel-perfect rendering or
+behavior in every terminal emulator. They don't exercise interactive TUI
+background management or TUI-specific switch/cancel/reload keyboard paths. RPC
+supplies lifecycle process coverage; the default in-process tests cover shared
+ownership and cancellation. No Xvfb or display server is used.
 
 ## Deferred work
 
-- Verify successful CLI/RPC/TUI delegation and progress rendering with a host built from the fixed revision.
-- Exercise OAuth refresh and provider-specific in-flight cancellation separately.
+- Diagnose the Claude Agent live timeout if that provider is required.
+- Check WebSocket-specific cancellation and real-account OAuth refresh separately
+  if those are release requirements. Controlled OAuth refresh is covered.
+- Add interactive TUI background-management and keyboard lifecycle checks if
+  those paths are needed beyond RPC lifecycle and PTY output verification.
 - Keep automatic completion messages disabled until delivery can atomically
   address or reject the originating session and admission/rendering/duplicate
   behavior has tests.
