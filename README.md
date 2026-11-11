@@ -8,15 +8,13 @@ model, prompt, tool selection, working directory, and cancellation context.
 
 Use Go 1.26.6 or later. Keep the Tau checkout at `../tau`; the `go.mod`
 replacement uses that checkout instead of a published SDK. The implementation
-was tested against Tau revision `c5bc528cd1ac2b74b1da431b622f033eceea3ae6`.
+was tested against Tau revision `0f0156ccf040fbd92e27e7f04f9cf0a2c5d716e4`.
 
-**Host compatibility blocker:** at that revision, Tau's native plugin manager
-omits `ToolCall.SessionId`. Delegation therefore returns `originating session
-is required`, even when initialization and lifecycle events carry a session ID.
-The plugin fails closed rather than assigning work to whichever session happens
-to be active. A generic Tau fix must propagate the originating session ID at
-tool-call dispatch, with switch-race tests. Loading the plugin or passing
-`plugin doctor` doesn't establish usable delegation in CLI, RPC, or TUI hosts.
+Use a Tau host built from that revision or a later revision containing its
+session-attribution fix. Older hosts omit `ToolCall.SessionId`, so delegation
+fails with `originating session is required`. Rebuilding only this plugin
+doesn't update your installed Tau host. The fix binds SDK tool descriptors to
+their owning session rather than whichever conversation is active at dispatch.
 
 ```sh
 go build -o tau-subagent ./cmd/tau-subagent
@@ -168,7 +166,8 @@ Background tests cover launch-RPC independence, shared concurrency, explicit
 retrieval, parent lifecycle ordering, admission/switch races, metadata recovery,
 retention, and concurrent lookup/cancellation/shutdown. An integration test uses
 Tau's actual SDK session construction, native plugin manager, and in-process
-plugin transport to verify switch-triggered cancellation.
+plugin transport to verify SDK tool dispatch, parent attribution, and
+switch-triggered cancellation.
 The standalone SDK probe has been removed.
 
 Opt-in smoke tests use the production runner and the built native executable:
@@ -177,16 +176,19 @@ Opt-in smoke tests use the production runner and the built native executable:
 TAU_SUBAGENT_LIVE_MODEL=openai-codex/gpt-6.1-sol \
   go test ./internal/subagent -run '^TestLiveProviderSmoke$' -v -count=1
 TAU_SUBAGENT_BINARY="$PWD/tau-subagent" \
+  TAU_SUBAGENT_LIVE_MODEL=openai-codex/gpt-6.1-sol \
   go test ./internal/subagent -run '^TestBuiltPluginHostSmoke$' -v -count=1
 ```
 
 The live check passed with configured credentials: response, six reported usage
 fields, and cancellation settled. It doesn't prove OAuth refresh or other
-providers. The built-plugin check passed load, ownership rejection, and staged
-reload through Tau's actual plugin manager. It deliberately expects the pinned
-host's missing-session-ID rejection, not successful host delegation. The doctor
-check passed handshake and both tool registrations. See [verification status](VERIFICATION.md)
-for acceptance evidence and remaining host-mode checks.
+providers. The built-plugin check passed live scoped SDK delegation before and
+after staged reload through Tau's actual plugin manager, with parent identity
+preserved. Unscoped calls still fail closed. Without the live-model variable,
+that test checks agent-loading dispatch without making a provider request.
+The doctor check passed handshake and both tool registrations. See
+[verification status](VERIFICATION.md) for acceptance evidence and remaining
+host-mode checks.
 
 Automatic completion delivery and workflow conveniences aren't implemented.
 Automatic messaging remains gated on session-addressed delivery and tests for

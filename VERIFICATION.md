@@ -1,27 +1,31 @@
 # Verification status
 
 Steps 1–3 of the implementation plan have deterministic coverage in production
-code. Host deployment is **blocked**, not release-ready, at Tau revision
-`c5bc528cd1ac2b74b1da431b622f033eceea3ae6`.
+code. Tau revision `0f0156ccf040fbd92e27e7f04f9cf0a2c5d716e4` fixes the host
+session-attribution blocker. Live delegation through the built native plugin
+and SDK manager passed. CLI, RPC, and TUI rendering still need separate checks.
 
-## Host compatibility blocker
+## Host session attribution
 
-Tau's `agent/plugins/plugins.go`, `Manager.executeToolResult`, constructs a
-`proto.ToolCall` without `SessionId`. This applies even when the manager has a
-session ID provider and initializes the plugin with an originating session ID.
-The subagent plugin rejects these calls with `originating session is required`.
+Tau's `ExecutePluginToolResultForSession` forwards the owning session ID into
+`ToolCall.SessionId`. SDK tool descriptors retain that owner at startup and
+registry refresh. Regression tests delay an old call during argument
+preparation while a replacement session is constructed, then verify the old
+call keeps its original identity. The legacy unscoped manager API leaves the
+identity empty rather than consulting the active UI session.
 
-`TestBuiltPluginHostSmoke` reproduces this through the built executable and the
-actual Tau manager, before and after staged reload. It is a successful
-**compatibility-rejection check**, not evidence of successful host delegation.
-The in-process lifecycle test verifies actual SDK lifecycle events, but doesn't
-exercise successful delegation through this broken manager dispatch path.
+`TestSDKParentSwitchCancelsBackground` exercises delegation through the actual
+SDK tool descriptor and native manager over in-process gRPC. It checks the run's
+parent ID, switch-triggered cancellation, and rejection of replacement-session
+retrieval. `TestBuiltPluginHostSmoke` exercises the executable through the same
+SDK/manager path. With a live model selected, it verifies successful delegation
+and parent identity before and after staged reload. Unscoped calls still return
+`originating session is required`.
 
-The prerequisite Tau change is generic: propagate the originating session ID
-at tool-call dispatch and test dispatch racing a conversation switch. Do not
-work around this by filling a missing ID from the plugin's active-parent state
-or an unscoped host query. That could attribute a delayed call to a replacement
-conversation. No sibling Tau files were changed during this audit.
+Older hosts, including `c5bc528cd1ac2b74b1da431b622f033eceea3ae6`, omit the
+session ID and cannot delegate. Build the host from the fixed revision as well
+as rebuilding the plugin. The installed `tau` command was not replaced by this
+change.
 
 ## Deterministic acceptance evidence
 
@@ -74,6 +78,7 @@ These opt-in checks also passed:
 TAU_SUBAGENT_LIVE_MODEL=openai-codex/gpt-6.1-sol \
   go test ./internal/subagent -run '^TestLiveProviderSmoke$' -v -count=1
 TAU_SUBAGENT_BINARY="$PWD/tau-subagent" \
+  TAU_SUBAGENT_LIVE_MODEL=openai-codex/gpt-6.1-sol \
   go test ./internal/subagent -run '^TestBuiltPluginHostSmoke$' -v -count=1
 ```
 
@@ -84,16 +89,19 @@ request is already in flight. No credentials or provider response bodies are
 logged. The test doesn't force token refresh, verify billing, or establish
 compatibility with other providers.
 
-The native subprocess check verifies load, explicit missing-ownership rejection,
-staged reload, and shutdown through the pinned Tau manager. Successful CLI,
-RPC, and TUI delegation, progress rendering, and host-mode cancellation remain
-unverified until the session-ID propagation blocker is fixed. No display server
-or Xvfb is used.
+The native subprocess check verifies load, explicit unscoped-call rejection,
+successful live scoped delegation before and after staged reload, parent
+identity, and shutdown through the fixed Tau manager. It temporarily links the
+configured credentials and models into an isolated configuration directory;
+no credential values are logged. Without the live-model variable, it verifies
+scoped dispatch reaches agent loading rather than calling a provider.
+
+Successful CLI, RPC, and TUI delegation, progress rendering, and host-mode
+cancellation still need mode-specific checks. No display server or Xvfb is used.
 
 ## Deferred work
 
-- Fix and validate originating-session propagation in Tau before host deployment.
-- Verify successful CLI/RPC/TUI delegation and progress rendering after that fix.
+- Verify successful CLI/RPC/TUI delegation and progress rendering with a host built from the fixed revision.
 - Exercise OAuth refresh and provider-specific in-flight cancellation separately.
 - Keep automatic completion messages disabled until delivery can atomically
   address or reject the originating session and admission/rendering/duplicate

@@ -12,9 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/losinggeneration/tau/agent"
 	"github.com/losinggeneration/tau/agent/plugins"
 	"github.com/losinggeneration/tau/agent/plugins/proto"
 	"github.com/losinggeneration/tau/ai"
+	"github.com/losinggeneration/tau/paths"
 	"github.com/losinggeneration/tau/sdk"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -231,7 +233,11 @@ func TestSDKParentSwitchCancelsBackground(t *testing.T) {
 		return nil, ctx.Err()
 	})
 	runner := fixtureRunner(t, p, 1)
-	s := testServer(t, runner, t.TempDir(), nil)
+	agentsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(agentsDir, "worker.md"), []byte("---\nmodel: probe/worker\ntools: [read]\n---\nWork."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := testServer(t, runner, agentsDir, nil)
 	listener := bufconn.Listen(1 << 20)
 	grpcServer := grpc.NewServer()
 	proto.RegisterPluginServer(grpcServer, s)
@@ -263,7 +269,7 @@ func TestSDKParentSwitchCancelsBackground(t *testing.T) {
 	if _, err := manager.Load(ctx, pluginPath); err != nil {
 		t.Fatal(err)
 	}
-	parentRuntime, err := sdk.NewRuntime(sdk.RuntimeOptions{Settings: &ai.Settings{}, ModelRegistry: ai.NewModelRegistry(), CredentialStore: credentialStore(t), PluginManager: manager, NoTools: true, NoContextFiles: true, Telemetry: new(false), SessionsDir: t.TempDir()})
+	parentRuntime, err := sdk.NewRuntime(sdk.RuntimeOptions{Settings: &ai.Settings{}, ModelRegistry: ai.NewModelRegistry(), CredentialStore: credentialStore(t), PluginManager: manager, NoBuiltinTools: true, NoContextFiles: true, Telemetry: new(false), SessionsDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +282,21 @@ func TestSDKParentSwitchCancelsBackground(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run, err := s.runs.Launch(ctx, old.ID(), fixtureRequest(t))
+	tool := old.(sdk.ToolLoadout).DescribeTool("subagent")
+	if tool == nil {
+		t.Fatal("SDK did not register delegation tool")
+	}
+	result, err := tool.Execute(agent.ToolContext{Context: ctx, ToolCallID: "background", Args: map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "background": true}})
+	if err != nil || result.IsError {
+		t.Fatalf("SDK delegation failed: %+v %v", result, err)
+	}
+	var run Run
+	if err := json.Unmarshal(result.StructuredContent, &run); err != nil {
+		t.Fatal(err)
+	}
+	if run.Parent != old.ID() {
+		t.Fatalf("SDK lost origin: %+v", run)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,9 +416,7 @@ func (s closeFailureSession) Close(ctx context.Context) error {
 	return errors.Join(s.Session.Close(ctx), errors.New("injected session cleanup failure"))
 }
 
-// The pinned Tau manager omits ToolCall.SessionId, even with a session ID
-// provider. Exercise the real executable to preserve fail-closed behavior and
-// distinguish plugin handshake/reload support from usable host delegation.
+// Exercise unscoped rejection and SDK-owned dispatch through the executable.
 func TestBuiltPluginHostSmoke(t *testing.T) {
 	binary := os.Getenv("TAU_SUBAGENT_BINARY")
 	if binary == "" {
@@ -406,7 +424,29 @@ func TestBuiltPluginHostSmoke(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+	originalConfig := paths.ConfigDir()
 	config := t.TempDir()
+	liveModel := os.Getenv("TAU_SUBAGENT_LIVE_MODEL")
+	if liveModel != "" {
+		for _, name := range []string{"auth.json", "models.json"} {
+			source := filepath.Join(originalConfig, name)
+			if _, err := os.Stat(source); os.IsNotExist(err) {
+				continue
+			} else if err != nil {
+				t.Fatal("cannot inspect live configuration")
+			}
+			if err := os.Symlink(source, filepath.Join(config, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(config, "agents"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		definition := fmt.Sprintf("---\nmodel: %s\ntools: [read]\n---\nFollow the task. Do not use tools.", liveModel)
+		if err := os.WriteFile(filepath.Join(config, "agents", "worker.md"), []byte(definition), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Setenv("TAU_CONFIG_DIR", config)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	manager := plugins.NewManager(config, nil, nil)
@@ -432,9 +472,47 @@ func TestBuiltPluginHostSmoke(t *testing.T) {
 		}
 	}
 	call()
+	runtime, err := sdk.NewRuntime(sdk.RuntimeOptions{Settings: &ai.Settings{}, ModelRegistry: ai.NewModelRegistry(), CredentialStore: credentialStore(t), PluginManager: manager, NoBuiltinTools: true, NoContextFiles: true, Telemetry: new(false), SessionsDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := runtime.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
+	parent, err := runtime.NewSession(ctx, sdk.SessionOptions{NoSession: true, CWD: t.TempDir(), SystemPrompt: "Parent", AppendSystemPrompts: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delegate := func() {
+		result, err := parent.(sdk.ToolLoadout).DescribeTool("subagent").Execute(agent.ToolContext{Context: ctx, ToolCallID: "scoped-smoke", Args: map[string]any{"agent": "worker", "task": "Reply only SUBAGENT_SMOKE_OK.", "cwd": t.TempDir()}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if liveModel != "" {
+			if result.IsError || !strings.Contains(result.Content, "SUBAGENT_SMOKE_OK") {
+				t.Fatal("scoped live host delegation failed")
+			}
+			var run Run
+			if err := json.Unmarshal(result.StructuredContent, &run); err != nil {
+				t.Fatal(err)
+			}
+			if run.Parent != parent.ID() {
+				t.Fatal("host delegation lost origin")
+			}
+		} else if !result.IsError || strings.Contains(result.Content, "originating session is required") {
+			t.Fatal("scoped dispatch did not reach agent loading")
+		}
+	}
+	delegate()
 	if err := manager.ReloadNamed(ctx, filepath.Base(binary)); err != nil {
 		t.Fatalf("staged executable reload failed: %v", err)
 	}
 	call()
-	t.Log("native subprocess load and staged reload passed; pinned host tool calls rejected because SessionId is absent")
+	if err := parent.(sdk.ToolRegistryReloader).ReloadToolRegistry(ctx); err != nil {
+		t.Fatal(err)
+	}
+	delegate()
+	t.Logf("native subprocess load, scoped SDK dispatch, unscoped rejection and staged reload passed; live delegation: %t", liveModel != "")
 }
