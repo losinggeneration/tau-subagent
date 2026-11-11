@@ -20,13 +20,14 @@ import (
 // Agent is a child configuration loaded from a Markdown file. Frontmatter holds
 // the configuration and the body is the system prompt.
 type Agent struct {
-	WaitForQuota bool     `yaml:"wait_for_quota"`
-	Name         string   `yaml:"name"`
-	Description  string   `yaml:"description"`
-	Model        string   `yaml:"model"`
-	Thinking     string   `yaml:"thinking"`
-	Tools        []string `yaml:"tools"`
-	Prompt       string   `yaml:"-"`
+	AlternativeModels []string `yaml:"alternative_models"`
+	WaitForQuota      bool     `yaml:"wait_for_quota"`
+	Name              string   `yaml:"name"`
+	Description       string   `yaml:"description"`
+	Model             string   `yaml:"model"`
+	Thinking          string   `yaml:"thinking"`
+	Tools             []string `yaml:"tools"`
+	Prompt            string   `yaml:"-"`
 }
 
 var errUnknownAgent = errors.New("unknown agent")
@@ -141,6 +142,14 @@ func (a Agent) validate() error {
 	if strings.TrimSpace(a.Model) == "" {
 		return errors.New("model is required")
 	}
+	if len(a.AlternativeModels) > 8 {
+		return errors.New("alternative_models must contain at most 8 identifiers")
+	}
+	for _, model := range a.AlternativeModels {
+		if len(model) > 256 || !qualifiedModel(model) {
+			return fmt.Errorf("invalid alternative model %q: require provider/model (at most 256 bytes)", model)
+		}
+	}
 	if a.Prompt == "" {
 		return errors.New("empty prompt")
 	}
@@ -158,4 +167,9 @@ func (a Agent) validate() error {
 		}
 	}
 	return nil
+}
+
+func qualifiedModel(model string) bool {
+	provider, id, ok := strings.Cut(model, "/")
+	return ok && provider != "" && id != "" && !strings.ContainsAny(model, " \t\r\n")
 }

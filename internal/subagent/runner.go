@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/losinggeneration/tau/ai"
 	"github.com/losinggeneration/tau/sdk"
 )
 
@@ -25,6 +27,9 @@ var ErrCancelled = errors.New("run cancelled")
 
 // ErrQuotaLimited reports a provider quota wait declined by this child.
 var ErrQuotaLimited = errors.New("child quota limit reached")
+
+// ErrProviderFailed reports a provider failure without exposing upstream diagnostics.
+var ErrProviderFailed = errors.New("child provider failed; upstream diagnostic withheld")
 
 // RuntimeOptions supplies instance configuration for a child. It must be safe
 // to call concurrently and must not mutate process environment or registries.
@@ -73,6 +78,7 @@ type QuotaLimit struct {
 
 // Result retains bounded output and usage only when the SDK reports it.
 type Result struct {
+	RetryModels     []string       `json:"retry_models,omitempty"`
 	Quota           *QuotaLimit    `json:"quota,omitempty"`
 	Output          string         `json:"output"`
 	Truncated       bool           `json:"truncated,omitempty"`
@@ -154,7 +160,17 @@ func (r *Runner) Run(ctx context.Context, req Request, progress Progress) (resul
 	}
 	result, err = collect(events, report, declineQuota, req.Agent.WaitForQuota)
 	result.ProgressDropped = stop()
+	if errors.Is(err, ErrQuotaLimited) || errors.Is(err, ErrProviderFailed) {
+		for _, model := range child.retryModels {
+			provider, _, _ := strings.Cut(model, "/")
+			if result.Quota != nil && provider == result.Quota.Provider {
+				continue
+			}
+			result.RetryModels = append(result.RetryModels, model)
+		}
+	}
 	if ctx.Err() != nil || r.ctx.Err() != nil {
+		result.RetryModels = nil
 		err = errors.Join(err, ErrCancelled, context.Cause(ctx), context.Cause(r.ctx))
 	}
 	return result, err
@@ -179,8 +195,9 @@ func (r *Runner) Close(ctx context.Context) error {
 }
 
 type child struct {
-	runtime sdk.Runtime
-	session sdk.Session
+	retryModels []string
+	runtime     sdk.Runtime
+	session     sdk.Session
 }
 
 func (c *child) close() error {
@@ -229,6 +246,18 @@ func (r *Runner) openChild(ctx context.Context, req Request) (*child, error) {
 		return nil, fmt.Errorf("create child runtime: %w", err)
 	}
 	c := &child{runtime: runtime}
+	registry := options.ModelRegistry
+	if registry == nil {
+		registry = ai.NewModelRegistry()
+	}
+	for _, candidate := range req.Agent.AlternativeModels {
+		if candidate == req.Agent.Model || slices.Contains(c.retryModels, candidate) {
+			continue
+		}
+		if _, err := registry.ResolveModel(candidate); err == nil {
+			c.retryModels = append(c.retryModels, candidate)
+		}
+	}
 	c.session, err = runtime.NewSession(ctx, sdk.SessionOptions{
 		Model: req.Agent.Model, ThinkingLevel: req.Agent.Thinking,
 		SystemPrompt: "Agent instructions:\n" + req.Agent.Prompt, AppendSystemPrompts: []string{},
@@ -274,7 +303,7 @@ func collect(events <-chan sdk.Event, report func(string), declineQuota func(), 
 			}
 		case "error":
 			if err == nil {
-				err = errors.New("child provider failed; upstream diagnostic withheld")
+				err = ErrProviderFailed
 			}
 		case "message_end":
 			if payload["role"] == "assistant" {

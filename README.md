@@ -105,6 +105,37 @@ explicitly rather than falling back silently. After a quota failure, the parent
 can submit a new call with a different model. This is a new child with the task
 supplied in that call, not a continuation or an automatic retry.
 
+### Suggest models for a retry
+
+An agent can declare a preferred retry shortlist in frontmatter:
+
+```yaml
+model: zai/glm-5.3-flash
+alternative_models:
+  - minimax/MiniMax-M3.1-Flash
+  - openai-codex/gpt-6-luna
+  - claude-agent/claude-haiku-5-5
+```
+
+After a provider error or declined quota wait, the result includes `retry_models`.
+Single-call and background-result error text also lists the choices, so the parent
+can submit another call with a `model` override. Parallel results and completion
+notifications carry the same structured field. No fallback is executed automatically.
+
+Candidates are checked against the child's Tau model registry, deduplicated in
+configured order, and omit the attempted model. Quota failures additionally omit
+other candidates on the provider reporting exhaustion. A per-call override keeps
+the original agent default as another candidate. The list is bounded to eight
+qualified identifiers, each at most 256 bytes; unknown catalog entries are omitted
+from results. The tool schema describes the configured default and shortlist.
+
+These are **suggestions, not availability checks**: credentials, current quota,
+transport health, and compatibility with the agent's thinking/tool configuration
+aren't verified. In particular, Claude can remain in a shortlist even while its
+subscription quota is exhausted if another provider failed. Tool errors, caller
+cancellation, context-loading failures, and other construction failures don't
+suggest switching providers. Suggestions aren't persisted or replayed after restart.
+
 ## Manage background runs
 
 Add `"background": true` to a `subagent` call to return a stable run ID without

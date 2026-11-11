@@ -94,3 +94,11 @@ func TestAgentCatalog(t *testing.T) {
 		t.Fatalf("unknown-agent recovery hides invalid definition: %v", err)
 	}
 }
+
+func TestAlternativeModelsValidation(t *testing.T) {
+	for _, field := range []string{"alternative_models: [unqualified]", "alternative_models: ['/model']", "alternative_models: ['provider/']", "alternative_models: ['provider/model with spaces']", "alternative_models: [p/1,p/2,p/3,p/4,p/5,p/6,p/7,p/8,p/9]", "alternative_models: ['p/" + strings.Repeat("x", 256) + "']"} {
+		if _, err := ParseAgent([]byte(strings.Replace(validAgent, "thinking: low", field, 1))); err == nil {
+			t.Fatalf("invalid alternatives accepted: %s", field)
+		}
+	}
+}

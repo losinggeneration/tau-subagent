@@ -290,3 +290,27 @@ rebuilt by path before rerunning executable checks. No display server or Xvfb wa
 started. The installed plugin was atomically replaced. Existing plugin processes
 must be reloaded or restarted to receive this fix. Context inclusion cannot
 ensure obedience by a model; tool permissions remain the enforcement boundary.
+
+## Preferred model lists and retry suggestions
+
+Agent frontmatter accepts bounded `alternative_models`. Provider-error and quota
+results return registry-resolvable `retry_models`, omitting duplicates and the
+attempted model. A structured quota event additionally excludes candidates on
+its exhausted provider. An explicit override retains the original default as a
+candidate without modifying the definition. Suggestions are advisory: no calls,
+credential refresh, quota probes, or automatic fallback are performed for them.
+
+`TestProviderFailureSuggestsConfiguredModels` first failed because the parser
+rejected `alternative_models`. It now verifies the user's four model identifiers,
+ordering, duplicate removal, and unknown-catalog filtering. Additional tests
+check quota-provider exclusion, no suggestions on success/tool error/cancellation,
+foreground and background plain-text/structured visibility, snapshot independence,
+input bounds, and retention of the default across overrides. A quota fixture's
+provider is the active fixture model's provider, not the concrete error type;
+the same-provider regression was corrected to assert against that real SDK event.
+
+Full tests, race ×20, vet, lint and all 14 executable checks pass. The live
+`zai/glm-5.3-flash` smoke passed response, six usage fields, and cancellation after
+observed SSE response bytes (22.54 seconds). The installed researcher default is
+now Z.ai with MiniMax-M3.1-Flash, gpt-6-luna and Claude Haiku 5.5 as alternatives.
+No claim is made that those alternatives have usable quota; Claude wasn't called.

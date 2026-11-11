@@ -942,3 +942,98 @@ func TestQuotaMetadataRejectsInvalidReset(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderFailureSuggestsConfiguredModels(t *testing.T) {
+	p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		return nil, &ai.ClaudeAgentUsageLimitError{Message: "fixture quota", ResetsAt: time.Now().Add(time.Hour)}
+	})
+	runner := fixtureRunner(t, p, 1)
+	definition := strings.Replace(validAgent, "thinking: low", "alternative_models: [probe/worker, zai/glm-5.3-flash, minimax/MiniMax-M3.1-Flash, openai-codex/gpt-6-luna, claude-agent/claude-haiku-5-5, zai/glm-5.3-flash, unknown/not-a-model]", 1)
+	a, err := ParseAgent([]byte(definition))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Model = "probe/worker"
+	req := fixtureRequest(t)
+	req.Agent = a
+	result, err := runner.Run(deadline(t), req, nil)
+	if !errors.Is(err, ErrQuotaLimited) {
+		t.Fatalf("expected quota failure: %v", err)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		RetryModels []string `json:"retry_models"`
+	}
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"zai/glm-5.3-flash", "minimax/MiniMax-M3.1-Flash", "openai-codex/gpt-6-luna", "claude-agent/claude-haiku-5-5"}
+	if !slices.Equal(payload.RetryModels, want) {
+		t.Fatalf("retry choices: %s", encoded)
+	}
+}
+
+func TestRetrySuggestionsOnlyForProviderFailures(t *testing.T) {
+	for _, kind := range []string{"provider", "success", "tool", "cancel"} {
+		t.Run(kind, func(t *testing.T) {
+			var calls atomic.Int32
+			p := fixture(t, func(ctx context.Context, _ *ai.Model, _ *ai.Context, _ ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+				switch kind {
+				case "provider":
+					return nil, errors.New("provider denied request")
+				case "tool":
+					if calls.Add(1) == 1 {
+						return toolMessage("read", "missing-file"), nil
+					}
+					return textMessage("recovered"), nil
+				case "cancel":
+					<-ctx.Done()
+					return nil, ctx.Err()
+				default:
+					return textMessage("done"), nil
+				}
+			})
+			req := fixtureRequest(t)
+			req.Agent.AlternativeModels = []string{"zai/glm-5.3-flash"}
+			ctx := deadline(t)
+			var cancel context.CancelFunc
+			if kind == "cancel" {
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			result, err := fixtureRunner(t, p, 1).Run(ctx, req, nil)
+			if kind == "provider" {
+				if !errors.Is(err, ErrProviderFailed) || len(result.RetryModels) != 1 {
+					t.Fatalf("provider failure lacks suggestions: %+v %v", result, err)
+				}
+			} else if len(result.RetryModels) != 0 {
+				t.Fatalf("non-provider outcome suggests provider retry: %+v %v", result, err)
+			}
+		})
+	}
+}
+
+func TestQuotaSuggestionsExcludeExhaustedProvider(t *testing.T) {
+	p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		return nil, &ai.ClaudeAgentUsageLimitError{Message: "fixture quota", ResetsAt: time.Now().Add(time.Hour)}
+	})
+	req := fixtureRequest(t)
+	req.Agent.AlternativeModels = []string{"probe/other", "zai/glm-5.3-flash"}
+	runner := fixtureRunner(t, p, 1)
+	originalOptions := runner.options
+	runner.options = func(ctx context.Context, cwd string) (sdk.RuntimeOptions, error) {
+		opts, err := originalOptions(ctx, cwd)
+		if err != nil {
+			return opts, err
+		}
+		err = opts.ModelRegistry.SetCustomModels("probe", []string{"worker", "other"})
+		return opts, err
+	}
+	result, err := runner.Run(deadline(t), req, nil)
+	if !errors.Is(err, ErrQuotaLimited) || !slices.Equal(result.RetryModels, []string{"zai/glm-5.3-flash"}) {
+		t.Fatalf("suggested exhausted provider: %+v %v", result, err)
+	}
+}

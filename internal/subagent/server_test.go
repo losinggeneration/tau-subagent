@@ -872,3 +872,80 @@ func TestInvalidPerCallModelOverride(t *testing.T) {
 		t.Fatalf("unknown model silently fell back: %+v %v", response, err)
 	}
 }
+
+func TestRetrySuggestionsReachForegroundAndBackgroundResults(t *testing.T) {
+	for _, background := range []bool{false, true} {
+		t.Run(fmt.Sprint(background), func(t *testing.T) {
+			p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+				return nil, &ai.ClaudeAgentUsageLimitError{Message: "fixture quota", ResetsAt: time.Now().Add(time.Hour)}
+			})
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "worker.md"), []byte("---\nmodel: probe/worker\nalternative_models: [zai/glm-5.3-flash, minimax/MiniMax-M3.1-Flash]\ntools: [read]\n---\nWork."), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			server := testServer(t, fixtureRunner(t, p, 1), dir, nil)
+			args, err := json.Marshal(map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "background": background})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := server.ExecuteTool(deadline(t), &proto.ToolCall{ToolName: "subagent", SessionId: "parent", Arguments: string(args)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var run Run
+			if err := json.Unmarshal([]byte(response.StructuredContent), &run); err != nil {
+				t.Fatal(err)
+			}
+			if background {
+				waitRun(t, server.runs, "parent", run.ID)
+				response, err = server.ExecuteTool(deadline(t), &proto.ToolCall{ToolName: "subagent_run", SessionId: "parent", Arguments: fmt.Sprintf(`{"id":%q,"action":"result"}`, run.ID)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal([]byte(response.StructuredContent), &run); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !response.IsError || len(run.Result.RetryModels) != 2 || !strings.Contains(response.Output, "zai/glm-5.3-flash") || !strings.Contains(response.Output, "unverified") {
+				t.Fatalf("suggestions invisible: %+v", response)
+			}
+			snapshot, err := server.runs.Lookup("parent", run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot.Result.RetryModels[0] = "mutated"
+			retained, err := server.runs.Lookup("parent", run.ID)
+			if err != nil || retained.Result.RetryModels[0] == "mutated" {
+				t.Fatal("retry model snapshot shares mutable state")
+			}
+		})
+	}
+}
+
+func TestModelOverrideRetainsDefaultAsRetryCandidate(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "worker.md"), []byte("---\nmodel: zai/glm-5.3-flash\nalternative_models: [minimax/MiniMax-M3.1-Flash]\ntools: [read]\n---\nWork."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(nil, dir, nil)
+	regs, err := server.ListRegistrations(t.Context(), &proto.ListRegistrationsRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range regs.Tools {
+		if tool.Name == "subagent_run" {
+			continue
+		}
+		if !strings.Contains(tool.Parameters["properties"], "zai/glm-5.3-flash") || !strings.Contains(tool.Parameters["properties"], "minimax/MiniMax-M3.1-Flash") {
+			t.Fatalf("model shortlist hidden from %s", tool.Name)
+		}
+	}
+	agent, err := server.agentForCall("worker", new("minimax/MiniMax-M3.1-Flash"))
+	if err != nil || len(agent.AlternativeModels) != 2 || agent.AlternativeModels[0] != "zai/glm-5.3-flash" {
+		t.Fatalf("lost original default: %+v %v", agent, err)
+	}
+	original, err := LoadAgent(dir, "worker")
+	if err != nil || original.Model != "zai/glm-5.3-flash" || len(original.AlternativeModels) != 1 {
+		t.Fatalf("override rewrote definition: %+v %v", original, err)
+	}
+}

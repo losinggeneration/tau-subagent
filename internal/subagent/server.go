@@ -48,6 +48,10 @@ func (s *Server) ListRegistrations(context.Context, *proto.ListRegistrationsRequ
 		if a.Description != "" {
 			description += ": " + a.Description
 		}
+		description += " (default model: " + a.Model + ")"
+		if len(a.AlternativeModels) > 0 {
+			description += "; retry candidates (quota/auth unverified): " + strings.Join(a.AlternativeModels, ", ")
+		}
 		descriptions = append(descriptions, description)
 	}
 	field := map[string]any{"type": "string", "description": "Configured agent name. No built-in or default names. Available agents: " + strings.Join(descriptions, "; ")}
@@ -210,6 +214,9 @@ func runResponse(run Run, includeResult bool) (*proto.ToolResult, error) {
 		}
 		if response.IsError {
 			response.Output = truncate(response.ErrorMessage, maxProgressBytes) + "\n" + response.Output
+			if len(run.Result.RetryModels) > 0 {
+				response.Output += "\nRetry candidates (registry-known; credentials, quota and compatibility unverified). Submit a new call with model set to one of: " + strings.Join(run.Result.RetryModels, ", ")
+			}
 		}
 	}
 	return response, nil
@@ -327,9 +334,14 @@ func (s *Server) agentForCall(name string, model *string) (Agent, error) {
 		return Agent{}, err
 	}
 	if model != nil {
-		provider, id, qualified := strings.Cut(*model, "/")
-		if !qualified || provider == "" || id == "" || strings.ContainsAny(*model, " \t\r\n") {
+		if !qualifiedModel(*model) {
 			return Agent{}, errors.New("model override must be a nonempty provider/model identifier")
+		}
+		if *model != a.Model && qualifiedModel(a.Model) {
+			a.AlternativeModels = append([]string{a.Model}, a.AlternativeModels...)
+			if len(a.AlternativeModels) > 8 {
+				a.AlternativeModels = a.AlternativeModels[:8]
+			}
 		}
 		a.Model = *model
 	}
