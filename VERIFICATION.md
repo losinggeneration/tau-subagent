@@ -240,4 +240,8 @@ binary was atomically copied into `~/.tau/agent/extensions/tau-subagent/`. A liv
 MiniMax parent given the original generic request selected `researcher` on its
 first call without filesystem discovery, and the child returned `hi`. The first
 verification script inspected `args` instead of the host event's `input` field;
-the corrected assertion and a fresh live run passed.
+a subsequent fresh run confirmed first-call selection, but its child execution
+was blocked by the metadata lock held by another active plugin instance. That
+lock failure is not counted as successful execution. The preceding inspected
+live run did return `hi`. Further live checks must use the existing parent or
+wait for its plugin to release metadata ownership.
