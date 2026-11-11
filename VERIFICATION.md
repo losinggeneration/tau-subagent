@@ -1,7 +1,8 @@
 # Verification status
 
-Steps 1–3 of the implementation plan have deterministic coverage in production
-code. Tau revision `0f0156ccf040fbd92e27e7f04f9cf0a2c5d716e4` fixes the host
+Steps 1–5 of the implementation plan are implemented. Deterministic tests and
+selected executable-host checks cover foreground/background delegation, opt-in
+completion delivery, and parallel convenience calls. Tau revision `0f0156ccf040fbd92e27e7f04f9cf0a2c5d716e4` fixes the host
 session-attribution blocker. Live delegation through the built native plugin
 and SDK manager passed. CLI text/JSON, RPC lifecycle, and PTY TUI progress/output checks also pass.
 
@@ -49,7 +50,8 @@ were found by running the actual RPC host.
 | Restart metadata marks interruption and unavailable output; bounded retention and queue | `TestRestartMetadata`, `TestRetentionAndLookupRaces`, `TestBackgroundQueueIsBounded` |
 | Exclusive metadata ownership with safe staged replacement | `TestMetadataHasOneOwner`, `TestStagedReplacementDefersMetadataOwnership` |
 | Concurrent construction, execution, cancellation, lookup and shutdown | Race-enabled suite, repeated 20 times |
-| Automatic completion turn admission, rendering and duplicate delivery | Not applicable: automatic delivery is disabled |
+| Automatic completion turn admission, rendering and duplicate delivery | `TestScopedHostCompletionStartsOrJoinsTurn` in Tau; `TestCompletionDeliveryOnceAndRetrievalFallback`; executable RPC/PTY checks |
+| Parallel convenience shares run ownership, concurrency and cancellation | `TestParallelDelegationSharesLifecycle`, `TestBackgroundParallelReturnsIndependentManagementHandles`; executable CLI JSON batch |
 
 A staged instance starts in standby when the metadata file is locked. It doesn't
 read or write the live snapshot, including on lifecycle events or shutdown.
@@ -91,8 +93,9 @@ returned the smoke response, reported six usage fields, and settled cancellation
 only after response-body bytes were observed at the HTTP transport boundary.
 The test forces SSE; the initial auto-transport Codex attempt used a WebSocket,
 which the HTTP observer couldn't see, and timed out. This isn't a WebSocket
-cancellation assertion. `claude-agent/haiku` timed out before the initial
-response and remains unverified. No provider response bodies or credentials are
+cancellation assertion. The initial `claude-agent/haiku` check timed out on a quota wait; the quota-specific
+check below now verifies early return and reset metadata. Successful generation
+and mid-generation cancellation remain unverified on that exhausted account. No provider response bodies or credentials are
 logged. Billing and every configured model aren't checked.
 
 `TestBootstrapRefreshesExpiredOAuthForConcurrentChildren` starts with expired
@@ -146,16 +149,12 @@ ownership and cancellation. No Xvfb or display server is used.
 
 ## Deferred work
 
-- Diagnose the Claude Agent live timeout if that provider is required.
 - Check WebSocket-specific cancellation and real-account OAuth refresh separately
   if those are release requirements. Controlled OAuth refresh is covered.
 - Add interactive TUI background-management and keyboard lifecycle checks if
   those paths are needed beyond RPC lifecycle and PTY output verification.
-- Keep automatic completion messages disabled until delivery can atomically
-  address or reject the originating session and admission/rendering/duplicate
-  behavior has tests.
-- Keep parallel convenience APIs, workflow scripts, worktrees, and budgets out
-  until a concrete need justifies them.
+- Workflow scripts, worktrees, budgets, dashboards, and resumable children are
+  outside the required scope; no follow-on implementation is assumed.
 
 ## Quota wait handling
 
@@ -186,3 +185,41 @@ Final gates for this change passed: `go test ./...`,
 `go test -race -count=20 ./...`, `go vet ./...`, `golangci-lint run ./...`
 (0 issues), plugin build, `git diff --check`, and all 11 executable-host
 CLI/JSON/RPC/TUI checks in `scripts/verify-hosts.py`.
+
+## Completion and parallel plan closure
+
+Tau revision `51a950ec602aedd73f02039380ceb4149d906516` adds an explicitly
+addressed host RPC. The SDK captures a matching session object or rejects the
+request; it never substitutes a replacement after a switch. A separate RPC name
+ensures older hosts fail closed instead of ignoring a new protobuf field.
+`TestScopedCustomDeliveryCapturedBeforeSwitchKeepsOrigin` holds delivery after
+capture while creating a replacement. `TestScopedHostCustomDeliveryRejectsReplacement`
+checks rejection when the switch wins. `TestScopedHostCompletionStartsOrJoinsTurn`
+checks idle startup, busy follow-up, observer publication, and one custom message.
+
+The plugin opts in through `notify`, attempts delivery once without retry, and
+keeps explicit retrieval after either delivery success or failure. Registry tests
+cover suppressed notifications on parent switch and delivery-failure fallback.
+Notification state and payloads are not replayed after restart. A timeout is an
+ambiguous acknowledgement, not evidence of model processing or non-delivery.
+
+The executable script now has 14 checks, including a real parallel tool call,
+RPC idle completion with exactly one custom event and a triggered response,
+explicit result retrieval afterward, and PTY completion/response rendering.
+CLI text/JSON remain foreground output checks, not automatic wakeup guarantees
+for a process that exits after its initial turn. Busy turn admission is covered
+at Tau's host/SDK boundary rather than inferred from idle rendering.
+
+Parallel batches validate all inputs before admission and preserve input order.
+They reuse independent run IDs, ownership, slot limits, progress, cancellation,
+and retrieval. Per-item admission failures remain visible; batches are not
+transactions. Tests cover foreground overlap and background launch-context
+independence with wrong-owner cancellation rejection.
+
+Tau gates pass: full tests, vet, lint; plugin and TUI package races ×10; focused
+SDK custom/scoped delivery races ×10; shim tests (52) and typecheck. Evidence is
+in Tau's `tmp/subagent-completion-*` logs. Single-process full SDK repetition has
+the previously recorded unrelated provider-registry pollution; focused repeats
+avoid claiming that broader gate. Plugin tests, race ×20, vet, lint and build
+pass. Workflow scripts, worktrees, budgets and richer UI are conditional extras,
+not missing acceptance criteria. No resumable-child feature was added.

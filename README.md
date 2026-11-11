@@ -8,10 +8,10 @@ model, prompt, tool selection, working directory, and cancellation context.
 
 Use Go 1.26.6 or later. Keep the Tau checkout at `../tau`; the `go.mod`
 replacement uses that checkout instead of a published SDK. The implementation
-was tested against Tau revision `85505811b644a8c68488ae975304f1ee02536897`.
+was tested against Tau revision `51a950ec602aedd73f02039380ceb4149d906516`.
 
 Use a Tau host built from that revision or a later revision containing its
-session-attribution and RPC extension/reload fixes. Older hosts omit `ToolCall.SessionId`, so delegation
+session-attribution, RPC extension/reload, and addressed-completion fixes. Older hosts omit `ToolCall.SessionId`, so delegation
 fails with `originating session is required`. Rebuilding only this plugin
 doesn't update your installed Tau host. The fix binds SDK tool descriptors to
 their owning session rather than whichever conversation is active at dispatch.
@@ -102,7 +102,7 @@ shutdown or a replacement session's start cancels that parent's unfinished work.
 Both lifecycle event orders are covered, including the SDK path where the new
 session starts before the old session closes. Switching back to the originating
 session permits retrieval of its retained results; a replacement conversation
-can't retrieve them. No completion messages or automatic turns are sent.
+can't retrieve them. Completion delivery is opt-in, as described below.
 
 The registry retains at most 128 runs and evicts the oldest settled run when
 full. If every retained run is active, admission fails. Background work uses a
@@ -192,7 +192,7 @@ The live SSE check passed for `openai-codex/gpt-6.1-sol`,
 `minimax/MiniMax-M2.7`, and `zai/glm-4.7`: response, six usage fields, and
 cancellation after upstream response bytes were observed. It forces SSE so the
 HTTP observer can prove the request is in flight. WebSocket cancellation isn't
-covered. `claude-agent/haiku` timed out and remains unverified.
+covered. `claude-agent/haiku` returned its quota reset timestamp promptly in the quota-specific live check; successful output and cancellation during generation remain unverified for that exhausted account.
 
 A deterministic test exercises Bootstrap's production OAuth refresh path with
 expired fixture credentials, two concurrent children, one refresh, persistence
@@ -203,7 +203,7 @@ The built-plugin check passed live scoped SDK delegation before and
 after staged reload through Tau's actual plugin manager, with parent identity
 preserved. Unscoped calls still fail closed. Without the live-model variable,
 that test checks agent-loading dispatch without making a provider request.
-The doctor check passed handshake and both tool registrations. See
+The doctor check passed handshake and all three tool registrations. See
 [verification status](VERIFICATION.md) for acceptance evidence and remaining
 host-mode checks.
 
@@ -224,10 +224,48 @@ until progress appears in terminal output, then verifies its final response.
 Text mode prints tool calls and results but doesn't print progress events.
 No display server is required.
 
-Automatic completion delivery and workflow conveniences aren't implemented.
-Automatic messaging remains gated on session-addressed delivery and tests for
-turn admission, rendering, and duplicate delivery in the selected host modes.
-Explicit result retrieval remains the supported completion path.
+## Completion notifications
+
+Set `"background": true, "notify": true` on a delegation to request one completion
+message. The plugin addresses the originating parent explicitly and asks Tau to
+start an idle turn or join a busy turn as a follow-up. RPC and TUI completion
+rendering are verified. One-shot CLI hosts exit when their prompt finishes;
+notifications do not keep those processes alive.
+
+Delivery is attempted once with a five-second deadline, without retries.
+`delivery` is `sending`, `delivered`, or `failed` in run status. `delivered` means
+host admission, not successful model processing. A lost acknowledgement can
+mean a message was admitted even though status reports failure. Explicit result
+retrieval stays available. Cancelled work does not notify. Restarted metadata
+never replays notifications. Older hosts without the addressed RPC reject it;
+the plugin never falls back to sending into the active conversation.
+
+## Parallel tasks
+
+`subagent_parallel` accepts 1–16 independent tasks and returns an array in input
+order, each containing `run` and an optional admission `error`:
+
+```json
+{
+  "tasks": [
+    {"agent": "researcher", "task": "Inspect configuration.", "cwd": "/project"},
+    {"agent": "researcher", "task": "Inspect tests.", "cwd": "/project"}
+  ],
+  "background": false
+}
+```
+
+The batch uses the same two-execution limit and ownership rules. Foreground
+batches wait for results; background batches return independent management IDs
+and can set `notify` for one notification per child. Definitions and request
+fields are validated before admission. Admission is not transactional: a queue,
+storage, or lifecycle failure can reject individual tasks after others start.
+Each result records that failure. Foreground cancellation applies to the whole
+batch; background cancellation uses each run ID. Each child retains its usual
+64 KiB output limit, so aggregate output can reach about 1 MiB plus metadata.
+
+Workflow scripts, worktrees, budgets, richer dashboards, and resumable children
+are outside this implementation plan's required scope.
 
 ### Provider quota waits
 

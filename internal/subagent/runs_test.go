@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -504,5 +505,116 @@ func TestStagedReplacementDefersMetadataOwnership(t *testing.T) {
 	}
 	if err != nil || run.State != "succeeded" {
 		t.Fatalf("replacement failed after handoff: %+v %v", run, err)
+	}
+}
+
+func TestCompletionDeliveryOnceAndRetrievalFallback(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+				return textMessage("completed child"), nil
+			})
+			r := testRuns(t, fixtureRunner(t, p, 2), "")
+			var calls atomic.Int32
+			delivered := make(chan struct{})
+			r.SetCompletionSender(func(ctx context.Context, run Run) error {
+				calls.Add(1)
+				if run.Parent != "parent" || run.Result.Output != "completed child" {
+					t.Error("wrong completion")
+				}
+				close(delivered)
+				if fail {
+					return errors.New("delivery failed")
+				}
+				return nil
+			})
+			req := fixtureRequest(t)
+			req.Notify = true
+			run, err := r.Launch(deadline(t), "parent", req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-delivered:
+			case <-deadline(t).Done():
+				t.Fatal("completion never delivered")
+			}
+			if err := r.Close(deadline(t)); err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				run, err = r.Lookup("parent", run.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := "delivered"
+			if fail {
+				want = "failed"
+			}
+			if calls.Load() != 1 || run.Delivery != want || run.Result.Output != "completed child" {
+				t.Fatalf("completion or fallback lost: %+v calls=%d", run, calls.Load())
+			}
+		})
+	}
+}
+
+func TestCompletionDoesNotNotifyReplacement(t *testing.T) {
+	started := make(chan struct{})
+	p := fixture(t, func(ctx context.Context, _ *ai.Model, _ *ai.Context, _ ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	r := testRuns(t, fixtureRunner(t, p, 1), "")
+	var calls atomic.Int32
+	r.SetCompletionSender(func(context.Context, Run) error { calls.Add(1); return nil })
+	req := fixtureRequest(t)
+	req.Notify = true
+	run, err := r.Launch(deadline(t), "origin", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	r.ParentEvent("session_start", "replacement")
+	if err := r.Close(deadline(t)); err != nil {
+		t.Fatal(err)
+	}
+	status, err := r.Lookup("origin", run.ID)
+	if err != nil || status.State != "cancelled" || calls.Load() != 0 {
+		t.Fatalf("switched child notified: %+v %v calls=%d", status, err, calls.Load())
+	}
+}
+
+func TestShutdownJoinsPendingCompletion(t *testing.T) {
+	p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		return textMessage("ready"), nil
+	})
+	r := testRuns(t, fixtureRunner(t, p, 1), "")
+	entered := make(chan struct{})
+	joined := make(chan struct{})
+	r.SetCompletionSender(func(ctx context.Context, _ Run) error { close(entered); <-ctx.Done(); close(joined); return ctx.Err() })
+	req := fixtureRequest(t)
+	req.Notify = true
+	run, err := r.Launch(deadline(t), "parent", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-deadline(t).Done():
+		t.Fatal("delivery did not start")
+	}
+	if err := r.Close(deadline(t)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-joined:
+	default:
+		t.Fatal("shutdown left delivery worker alive")
+	}
+	status, err := r.Lookup("parent", run.ID)
+	if err != nil || status.Delivery != "failed" || status.Result.Output != "ready" {
+		t.Fatalf("shutdown lost retrieval fallback: %+v %v", status, err)
 	}
 }

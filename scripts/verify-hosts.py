@@ -29,6 +29,8 @@ class Provider(http.server.ThreadingHTTPServer):
         self.entered = threading.Event()
         self.disconnected = threading.Event()
         self.errors = queue.Queue()
+        self.notify_gate = False
+        self.notify_release = threading.Event()
         self.tui_gate = False
         self.tui_entered = threading.Event()
         self.tui_release = threading.Event()
@@ -66,6 +68,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.server.disconnected.set()
                 return
             if request["model"] == "child":
+                if self.server.notify_gate:
+                    assert self.server.notify_release.wait(15), "completion child was not released"
                 if tools:
                     if self.server.tui_gate:
                         self.server.tui_entered.set()
@@ -73,13 +77,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.text("CHILD_RESULT_OK")
                 else:
                     self.tool("read", {"path": str(self.server.cwd / "marker.txt")})
+            elif task.startswith("Subagent completion:"):
+                self.text("AUTO_COMPLETION_ACK")
             elif tools:
                 self.text("PARENT_DONE " + str(tools[-1]["content"]))
+            elif task == "PARALLEL":
+                self.tool("subagent_parallel", {"tasks": [{"agent": "worker", "task": "inspect", "cwd": str(self.server.cwd)} for _ in range(2)]})
             elif task.startswith(("STATUS ", "RESULT ", "CANCEL ")):
                 action, run_id = task.split(" ", 1)
                 self.tool("subagent_run", {"id": run_id, "action": action.lower()})
             else:
-                self.tool("subagent", {"agent": "worker", "task": "BLOCK" if task in ("LAUNCH", "FOREGROUND_BLOCK") else "inspect", "cwd": str(self.server.cwd), "background": task in ("LAUNCH", "BACKGROUND_FINISH")})
+                self.tool("subagent", {"agent": "worker", "task": "BLOCK" if task in ("LAUNCH", "FOREGROUND_BLOCK") else "inspect", "cwd": str(self.server.cwd), "background": task in ("LAUNCH", "BACKGROUND_FINISH", "NOTIFY"), "notify": task == "NOTIFY"})
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as error:
@@ -249,11 +257,39 @@ def check_rpc(command, env, cwd, provider, config):
         rpc.close()
 
 
-def check_tui(command, env, cwd, provider):
-    provider.tui_gate = True
+def check_notifications(command, env, cwd, provider):
+    provider.notify_gate = True
+    provider.notify_release.clear()
+    rpc = RPC(command, env, cwd)
+    try:
+        frames = rpc.prompt("NOTIFY")
+        run_id = json.loads(tool_result(frames)["output"])["id"]
+        provider.notify_release.set()
+        frames = []
+        while True:
+            frame = rpc.next()
+            frames.append(frame)
+            if frame.get("type") == "session_end":
+                break
+        notices = [f for f in frames if f.get("type") == "message_end" and f.get("role") == "custom"]
+        assert len(notices) == 1 and run_id in json.dumps(notices[0]), frames
+        assert "AUTO_COMPLETION_ACK" in json.dumps(frames), frames
+        assert "CHILD_RESULT_OK" in tool_result(rpc.prompt("RESULT " + run_id))["output"]
+        print("PASS RPC automatic completion starts idle parent turn once; result remains retrievable", flush=True)
+    finally:
+        rpc.close()
+        provider.notify_gate = False
+
+
+def check_tui(command, env, cwd, provider, notify=False):
+    provider.tui_gate = not notify
+    provider.notify_gate = notify
+    provider.notify_release.clear()
+    provider.tui_entered.clear()
+    provider.tui_release.clear()
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
-    process = subprocess.Popen(command + ["FOREGROUND"], stdin=slave, stdout=slave, stderr=slave, env=env, cwd=cwd, start_new_session=True)
+    process = subprocess.Popen(command + ["NOTIFY" if notify else "FOREGROUND"], stdin=slave, stdout=slave, stderr=slave, env=env, cwd=cwd, start_new_session=True)
     os.close(slave)
     output = b""
     try:
@@ -274,13 +310,21 @@ def check_tui(command, env, cwd, provider):
                     if not provider.tui_release.is_set():
                         print("PASS TUI renders child progress before final output", flush=True)
                     provider.tui_release.set()
-                if b"PARENT_DONE" in output and b"CHILD_RESULT_OK" in output:
+                if notify and b"PARENT_DONE" in output:
+                    provider.notify_release.set()
+                visible = re.sub(rb"\s+", b"", re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output))
+                if notify and b"AUTO_COMPLETION_ACK" in visible and b"Subagentcompletion:" in visible:
+                    print("PASS TUI renders automatic completion and the triggered parent response", flush=True)
+                    return
+                if not notify and b"PARENT_DONE" in output and b"CHILD_RESULT_OK" in output:
                     print("PASS TUI renders delegated final output through a PTY", flush=True)
                     return
             assert process.poll() is None, output[-1500:].decode(errors="replace")
-        raise AssertionError("TUI did not render progress and final output before deadline")
+        raise AssertionError("TUI did not render expected output before deadline")
     finally:
         provider.tui_release.set()
+        provider.notify_release.set()
+        provider.notify_gate = False
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGTERM)
             try:
@@ -311,7 +355,7 @@ def main():
             (config / "auth.json").write_text("{}")
             (config / "settings.json").write_text(json.dumps({"retry": {"enabled": False}, "defaultProvider": "smoke", "defaultModel": "parent"}))
             env = dict(os.environ, TAU_CONFIG_DIR=str(config), XDG_RUNTIME_DIR=str(config), TERM="xterm-256color", NO_COLOR="1")
-            command = [str(args.tau.resolve()), "--no-session", "--no-approve", "--no-context-files", "--no-skills", "--no-prompt-templates", "--extension", str(args.plugin.resolve()), "--model", "smoke/parent", "--tools", "subagent,subagent_run", "--system-prompt", "Use delegation tools for tasks."]
+            command = [str(args.tau.resolve()), "--no-session", "--no-approve", "--no-context-files", "--no-skills", "--no-prompt-templates", "--extension", str(args.plugin.resolve()), "--model", "smoke/parent", "--tools", "subagent,subagent_run,subagent_parallel", "--system-prompt", "Use delegation tools for tasks."]
             for mode in ("text", "json"):
                 result = subprocess.run(command + ["--mode", mode, "FOREGROUND"], cwd=cwd, env=env, capture_output=True, text=True, timeout=20)
                 assert result.returncode == 0, result.stderr
@@ -320,8 +364,15 @@ def main():
                     frames = [json.loads(line) for line in result.stdout.splitlines()]
                     assert any(f.get("type") == "tool_progress" for f in frames), "JSON lost child progress"
                 print("PASS CLI " + mode + " delegated output" + (" and progress" if mode == "json" else ""), flush=True)
+            result = subprocess.run(command + ["--mode", "json", "PARALLEL"], cwd=cwd, env=env, capture_output=True, text=True, timeout=20)
+            assert result.returncode == 0, result.stderr
+            batch = json.loads(tool_result([json.loads(line) for line in result.stdout.splitlines()])["output"])
+            assert len(batch) == 2 and all(item["run"]["state"] == "succeeded" and item["run"]["result"]["output"] == "CHILD_RESULT_OK" for item in batch), batch
+            print("PASS CLI parallel convenience uses independent retrievable runs", flush=True)
             check_rpc(command, env, cwd, provider, config)
+            check_notifications(command, env, cwd, provider)
             check_tui(command, env, cwd, provider)
+            check_tui(command, env, cwd, provider, notify=True)
             assert provider.errors.empty(), list(provider.errors.queue)
         finally:
             provider.shutdown()

@@ -66,7 +66,7 @@ func TestForegroundPluginRPC(t *testing.T) {
 		t.Fatalf("handshake: %v %v", init, err)
 	}
 	regs, err := client.ListRegistrations(ctx, &proto.ListRegistrationsRequest{})
-	if err != nil || len(regs.Tools) != 2 || regs.Tools[0].Name != "subagent" {
+	if err != nil || len(regs.Tools) != 3 || regs.Tools[0].Name != "subagent" {
 		t.Fatalf("registrations: %v %v", regs, err)
 	}
 	args, err := json.Marshal(map[string]string{"agent": "researcher", "task": "inspect source", "cwd": t.TempDir()})
@@ -562,6 +562,122 @@ func TestQuotaFailureThroughForegroundAndBackground(t *testing.T) {
 		retained, err := server.runs.Lookup("parent", run.ID)
 		if err != nil || retained.Result.Quota.ResetsAt == "changed" {
 			t.Fatal("quota snapshot shares mutable state")
+		}
+	}
+}
+
+func TestParallelDelegationSharesLifecycle(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	p := fixture(t, func(ctx context.Context, _ *ai.Model, _ *ai.Context, _ ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		started <- struct{}{}
+		select {
+		case <-release:
+			return textMessage("parallel result"), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	runner := fixtureRunner(t, p, 2)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "worker.md"), []byte("---\nmodel: probe/worker\ntools: [read]\n---\nWork."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := testServer(t, runner, dir, nil)
+	task := map[string]string{"agent": "worker", "task": "inspect", "cwd": t.TempDir()}
+	args, err := json.Marshal(map[string]any{"tasks": []any{task, task}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *proto.ToolResult, 1)
+	go func() {
+		response, err := server.ExecuteTool(deadline(t), &proto.ToolCall{ToolName: "subagent_parallel", SessionId: "parent", Arguments: string(args)})
+		if err != nil {
+			t.Error(err)
+		}
+		done <- response
+	}()
+	for range 2 {
+		select {
+		case <-started:
+		case <-deadline(t).Done():
+			t.Fatal("parallel tasks didn't overlap")
+		}
+	}
+	close(release)
+	response := <-done
+	if response == nil || response.IsError {
+		t.Fatalf("parallel failed: %v", response)
+	}
+	var results []struct {
+		Run Run `json:"run"`
+	}
+	if err := json.Unmarshal([]byte(response.Output), &results); err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 2 || results[0].Run.ID == results[1].Run.ID {
+		t.Fatalf("missing independent run IDs: %+v", results)
+	}
+	for _, result := range results {
+		run, err := server.runs.Lookup("parent", result.Run.ID)
+		if err != nil || run.State != "succeeded" || run.Result.Output != "parallel result" {
+			t.Fatalf("batch bypassed lifecycle: %+v %v", run, err)
+		}
+	}
+	for _, invalid := range []string{`{"tasks":[]}`, `{"tasks":[{"agent":"missing","task":"x","cwd":"/tmp"}]}`, `{"tasks":[{"agent":"worker","task":"x","cwd":"relative"}]}`, `{"tasks":[{"agent":"worker","task":"x","cwd":"/tmp"}],"notify":true}`} {
+		response, err := server.ExecuteTool(deadline(t), &proto.ToolCall{ToolName: "subagent_parallel", SessionId: "parent", Arguments: invalid})
+		if err != nil || !response.IsError {
+			t.Fatalf("invalid batch accepted: %+v %v", response, err)
+		}
+	}
+}
+
+func TestBackgroundParallelReturnsIndependentManagementHandles(t *testing.T) {
+	started := make(chan struct{}, 2)
+	p := fixture(t, func(ctx context.Context, _ *ai.Model, _ *ai.Context, _ ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	server := testServer(t, fixtureRunner(t, p, 2), t.TempDir(), nil)
+	if err := os.WriteFile(filepath.Join(server.agentsDir, "worker.md"), []byte("---\nmodel: probe/worker\ntools: [read]\n---\nWork."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, err := json.Marshal(map[string]any{"background": true, "tasks": []any{map[string]string{"agent": "worker", "task": "a", "cwd": t.TempDir()}, map[string]string{"agent": "worker", "task": "b", "cwd": t.TempDir()}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch, cancel := context.WithCancel(deadline(t))
+	response, err := server.ExecuteTool(launch, &proto.ToolCall{ToolName: "subagent_parallel", SessionId: "parent", Arguments: string(args)})
+	cancel()
+	if err != nil || response.IsError {
+		t.Fatalf("batch launch: %+v %v", response, err)
+	}
+	var batch []struct {
+		Run Run `json:"run"`
+	}
+	if err := json.Unmarshal([]byte(response.Output), &batch); err != nil {
+		t.Fatal(err)
+	}
+	if len(batch) != 2 {
+		t.Fatalf("missing handles: %s", response.Output)
+	}
+	for range 2 {
+		select {
+		case <-started:
+		case <-deadline(t).Done():
+			t.Fatal("launch RPC cancellation killed background batch")
+		}
+	}
+	for _, item := range batch {
+		if _, err := server.runs.Cancel("other", item.Run.ID); err == nil {
+			t.Fatal("wrong owner cancelled batch child")
+		}
+		if _, err := server.runs.Cancel("parent", item.Run.ID); err != nil {
+			t.Fatal(err)
+		}
+		if run := waitRun(t, server.runs, "parent", item.Run.ID); run.State != "cancelled" {
+			t.Fatalf("batch child not cancelled: %+v", run)
 		}
 	}
 }

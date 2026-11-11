@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/losinggeneration/tau/agent/plugins/proto"
@@ -37,10 +38,13 @@ func (s *Server) Initialize(_ context.Context, req *proto.InitRequest) (*proto.I
 func (s *Server) ListRegistrations(context.Context, *proto.ListRegistrationsRequest) (*proto.Registrations, error) {
 	return &proto.Registrations{EventSubscriptions: []string{"session_start", "session_shutdown"}, Tools: []*proto.ToolRegistration{{
 		Name: "subagent", Description: "Delegate to an independent child session, in the foreground or background. The working directory is not a sandbox.",
-		Parameters: map[string]string{"type": "object", "required": `["agent","task","cwd"]`, "additionalProperties": "false", "properties": `{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string","description":"Absolute child working directory."},"background":{"type":"boolean","description":"Return a run ID promptly; retrieve the result explicitly."}}`},
+		Parameters: map[string]string{"type": "object", "required": `["agent","task","cwd"]`, "additionalProperties": "false", "properties": `{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string","description":"Absolute child working directory."},"background":{"type":"boolean","description":"Return a run ID promptly; retrieve the result explicitly."},"notify":{"type":"boolean","description":"Send one completion message to the originating parent and start or join a turn. Requires background."}}`},
 	}, {
 		Name: "subagent_run", Description: "Query status, retrieve a result, or cancel an originating session's run by ID.",
 		Parameters: map[string]string{"type": "object", "required": `["id","action"]`, "additionalProperties": "false", "properties": `{"id":{"type":"string"},"action":{"type":"string","enum":["status","result","cancel"]}}`},
+	}, {
+		Name: "subagent_parallel", Description: "Delegate 1–16 independent tasks under the same concurrency limit; results keep input order.",
+		Parameters: map[string]string{"type": "object", "required": `["tasks"]`, "additionalProperties": "false", "properties": `{"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["agent","task","cwd"],"additionalProperties":false,"properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"}}}},"background":{"type":"boolean"},"notify":{"type":"boolean","description":"One completion per background child."}}`},
 	}}}, nil
 }
 
@@ -76,6 +80,9 @@ func (s *Server) ExecuteTool(ctx context.Context, call *proto.ToolCall) (*proto.
 		}
 		return runResponse(run, args.Action == "result")
 	}
+	if call.ToolName == "subagent_parallel" {
+		return s.parallel(ctx, call)
+	}
 	if call.ToolName != "subagent" {
 		return failure(errors.New("unknown tool"))
 	}
@@ -84,6 +91,7 @@ func (s *Server) ExecuteTool(ctx context.Context, call *proto.ToolCall) (*proto.
 		Task       string `json:"task"`
 		CWD        string `json:"cwd"`
 		Background bool   `json:"background"`
+		Notify     bool   `json:"notify"`
 	}
 	if err := decodeArguments(call.Arguments, &args); err != nil {
 		return failure(err)
@@ -92,7 +100,10 @@ func (s *Server) ExecuteTool(ctx context.Context, call *proto.ToolCall) (*proto.
 	if err != nil {
 		return failure(err)
 	}
-	req := Request{Agent: a, Task: args.Task, CWD: args.CWD}
+	if args.Notify && !args.Background {
+		return failure(errors.New("notify requires background"))
+	}
+	req := Request{Agent: a, Task: args.Task, CWD: args.CWD, Notify: args.Notify}
 	if args.Background {
 		run, err := s.runs.Launch(ctx, call.SessionId, req)
 		if err != nil {
@@ -184,4 +195,98 @@ func (s *Server) OnEvent(_ context.Context, event *proto.Event) (*proto.EventRes
 	}
 	s.runs.ParentEvent(event.Name, event.SessionId)
 	return &proto.EventResponse{}, nil
+}
+
+// parallel reuses the single-run lifecycle; the batch isn't a transaction.
+// All definitions and requests are validated before admitting the first run.
+func (s *Server) parallel(ctx context.Context, call *proto.ToolCall) (*proto.ToolResult, error) {
+	var args struct {
+		Tasks []struct {
+			Agent string `json:"agent"`
+			Task  string `json:"task"`
+			CWD   string `json:"cwd"`
+		} `json:"tasks"`
+		Background bool `json:"background"`
+		Notify     bool `json:"notify"`
+	}
+	failure := func(err error) (*proto.ToolResult, error) {
+		message := truncate(err.Error(), maxProgressBytes)
+		return &proto.ToolResult{IsError: true, Output: message, ErrorMessage: message}, nil
+	}
+	if err := decodeArguments(call.Arguments, &args); err != nil {
+		return failure(err)
+	}
+	if len(args.Tasks) < 1 || len(args.Tasks) > 16 {
+		return failure(errors.New("tasks must contain 1–16 requests"))
+	}
+	if args.Notify && !args.Background {
+		return failure(errors.New("notify requires background"))
+	}
+	requests := make([]Request, len(args.Tasks))
+	for i, task := range args.Tasks {
+		a, err := LoadAgent(s.agentsDir, task.Agent)
+		if err != nil {
+			return failure(err)
+		}
+		req := Request{Agent: a, Task: task.Task, CWD: task.CWD, Notify: args.Notify}
+		if err := validateRequest(req); err != nil {
+			return failure(err)
+		}
+		requests[i] = req
+	}
+	ctx, cancel := context.WithTimeout(ctx, 14*time.Minute)
+	defer cancel()
+	type item struct {
+		Run   Run    `json:"run"`
+		Error string `json:"error,omitempty"`
+	}
+	results := make([]item, len(requests))
+	execute := func(i int) {
+		var run Run
+		var err error
+		if args.Background {
+			run, err = s.runs.Launch(ctx, call.SessionId, requests[i])
+		} else {
+			var progress Progress
+			var dropped int
+			if s.progress != nil {
+				progress = func(ctx context.Context, line string) {
+					delivery, cancel := context.WithTimeout(ctx, time.Second)
+					defer cancel()
+					if err := s.progress(delivery, call.ToolCallId, fmt.Sprintf("task %d: %s", i+1, line)); err != nil {
+						dropped++
+					}
+				}
+			}
+			run, err = s.runs.Foreground(ctx, call.SessionId, requests[i], progress)
+			run.Result.ProgressDropped += dropped
+		}
+		if args.Background {
+			run.Result = Result{}
+		}
+		results[i].Run = run
+		if err != nil {
+			results[i].Error = truncate(err.Error(), maxProgressBytes)
+		}
+	}
+	if args.Background {
+		for i := range requests {
+			execute(i)
+		}
+	} else {
+		var wg sync.WaitGroup
+		for i := range requests {
+			wg.Go(func() { execute(i) })
+		}
+		wg.Wait()
+	}
+	failed := false
+	for _, item := range results {
+		failed = failed || item.Error != "" || !args.Background && item.Run.State != "succeeded"
+	}
+	encoded, err := json.Marshal(results)
+	if err != nil {
+		return nil, fmt.Errorf("encode parallel results: %w", err)
+	}
+	return &proto.ToolResult{Output: string(encoded), StructuredContent: string(encoded), IsError: failed}, nil
 }

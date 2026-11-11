@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -66,6 +67,25 @@ func run() (err error) {
 		defer func() { err = errors.Join(err, conn.Close()) }()
 		host := proto.NewHostClient(conn)
 		identity := os.Getenv("TAU_PLUGIN_NAME")
+		runs.SetCompletionSender(func(ctx context.Context, run subagent.Run) error {
+			response, err := json.Marshal(run)
+			if err != nil {
+				return fmt.Errorf("encode completion result: %w", err)
+			}
+			message, err := json.Marshal(map[string]any{"customType": "subagent_completion", "content": "Subagent completion: " + string(response), "display": true, "details": map[string]string{"run_id": run.ID}})
+			if err != nil {
+				return fmt.Errorf("encode completion message: %w", err)
+			}
+			ctx = metadata.AppendToOutgoingContext(ctx, "tau-plugin-name", identity)
+			delivered, err := host.SessionSendCustomMessageToSession(ctx, &proto.SessionSendCustomMessageRequest{SessionId: run.Parent, MessageJson: string(message), TriggerTurn: new(true), DeliverAs: "followUp"})
+			if err != nil {
+				return fmt.Errorf("deliver completion: %w", err)
+			}
+			if !delivered.Ok {
+				return errors.New("host rejected completion")
+			}
+			return nil
+		})
 		progress = func(ctx context.Context, callID, line string) error {
 			ctx = metadata.AppendToOutgoingContext(ctx, "tau-plugin-name", identity)
 			_, err := host.ToolProgress(ctx, &proto.ToolProgressEvent{ToolCallId: callID, Content: line})

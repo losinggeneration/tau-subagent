@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/gofrs/flock"
 )
@@ -23,6 +24,7 @@ var errMetadataOwned = errors.New("run metadata is owned by another plugin insta
 
 // Run records ownership and state without retaining the task or agent prompt.
 type Run struct {
+	Delivery          string `json:"delivery,omitempty"`
 	ID                string `json:"id"`
 	Parent            string `json:"parent"`
 	Agent             string `json:"agent"`
@@ -63,6 +65,7 @@ type Runs struct {
 	closeErr       error
 	closeFinished  bool
 	fileLock       *flock.Flock
+	completion     func(context.Context, Run) error
 	metadataOwned  bool
 }
 
@@ -136,6 +139,7 @@ func (r *Runs) saveLocked() error {
 		// Only identity and lifecycle survive a restart, not model-generated data.
 		run.Result = Result{}
 		run.Error = ""
+		run.Delivery = ""
 		run.ResultUnavailable = true
 		saved = append(saved, run)
 	}
@@ -240,6 +244,14 @@ func (r *Runs) admit(ctx context.Context, parent string, req Request, background
 	return entry, nil
 }
 
+// SetCompletionSender configures bounded, session-addressed completion delivery.
+// A sender must honor its context. Delivery is attempted once, without retries.
+func (r *Runs) SetCompletionSender(sender func(context.Context, Run) error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.completion = sender
+}
+
 // Launch returns before provider work finishes and doesn't retain the RPC context.
 func (r *Runs) Launch(ctx context.Context, parent string, req Request) (Run, error) {
 	entry, err := r.admit(ctx, parent, req, true)
@@ -253,6 +265,7 @@ func (r *Runs) Launch(ctx context.Context, parent string, req Request) (Run, err
 
 // Foreground registers and executes a caller-owned run.
 func (r *Runs) Foreground(ctx context.Context, parent string, req Request, progress Progress) (Run, error) {
+	req.Notify = false
 	entry, err := r.admit(ctx, parent, req, false)
 	if err != nil {
 		return Run{}, err
@@ -293,7 +306,6 @@ func (r *Runs) execute(entry *runEntry, progress Progress) {
 	r.mu.Unlock()
 	result, err := r.runner.Run(entry.ctx, req, progress)
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	entry.settled = true
 	entry.Result = result
 	if entry.ctx.Err() != nil || errors.Is(err, ErrCancelled) {
@@ -306,12 +318,40 @@ func (r *Runs) execute(entry *runEntry, progress Progress) {
 	if err != nil {
 		entry.Error = truncate(err.Error(), maxProgressBytes)
 	}
+	notify := entry.req.Notify
 	entry.cancel()
 	entry.req = Request{}
 	if saveErr := r.saveLocked(); saveErr != nil {
 		r.storageErr = saveErr
 		entry.State = "failed"
 		entry.Error = "failed to persist run metadata"
+	}
+	sender := r.completion
+	notify = notify && !r.closed && entry.Parent == r.activeParent && entry.State != "cancelled"
+	var completion Run
+	if notify {
+		entry.Delivery = "sending"
+		entry.settled = false
+		completion = snapshot(entry)
+	}
+	r.mu.Unlock()
+	if notify {
+		ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
+		var deliveryErr error
+		if sender == nil {
+			deliveryErr = errors.New("completion delivery unavailable")
+		} else {
+			deliveryErr = sender(ctx, completion)
+		}
+		cancel()
+		r.mu.Lock()
+		if deliveryErr != nil {
+			entry.Delivery = "failed"
+		} else {
+			entry.Delivery = "delivered"
+		}
+		entry.settled = true
+		r.mu.Unlock()
 	}
 }
 
@@ -485,6 +525,7 @@ func (r *Runs) restore() error {
 		run.Result = Result{}
 		run.ResultUnavailable = true
 		run.Error = ""
+		run.Delivery = ""
 		if run.State == "queued" || run.State == "running" {
 			run.State = "cancelled"
 			run.Interrupted = true

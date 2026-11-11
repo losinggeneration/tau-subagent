@@ -57,6 +57,7 @@ func NewRunner(options RuntimeOptions, limit int) (*Runner, error) {
 
 // Request is one delegated task.
 type Request struct {
+	Notify    bool
 	onRunning func()
 	Agent     Agent
 	Task      string
