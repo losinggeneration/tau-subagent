@@ -228,3 +228,28 @@ Automatic completion delivery and workflow conveniences aren't implemented.
 Automatic messaging remains gated on session-addressed delivery and tests for
 turn admission, rendering, and duplicate delivery in the selected host modes.
 Explicit result retrieval remains the supported completion path.
+
+### Provider quota waits
+
+By default, a child returns a failed run as soon as Tau reports a provider quota
+wait. Its result includes `quota.provider` and, when available,
+`quota.resets_at` as a UTC RFC 3339 timestamp. The plain-text error also includes
+the reset time. Retrieve a background run's result to read these fields. Reset
+times are provider estimates, not admission guarantees.
+
+To keep a child waiting until the provider's quota resets, add this optional
+agent frontmatter field:
+
+```yaml
+wait_for_quota: true
+```
+
+Waiting occupies a concurrency slot. Cancellation, parent lifecycle changes,
+and the foreground deadline still apply. This policy only handles structured
+quota waits; ordinary transient-error retries are unchanged. Providers that
+fail without a structured quota event cannot supply these fields.
+
+Child sessions are ephemeral. A failed run ID identifies a result, **not a
+resumable session**. After the reset, submit a new task with any required context.
+Continuing the same child would require a separate persistent-history feature;
+this plugin does not retain child conversations or issue continuation tokens.

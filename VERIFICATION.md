@@ -156,3 +156,33 @@ ownership and cancellation. No Xvfb or display server is used.
   behavior has tests.
 - Keep parallel convenience APIs, workflow scripts, worktrees, and budgets out
   until a concrete need justifies them.
+
+## Quota wait handling
+
+Children now decline structured quota waits by default, return a failed run with
+safe provider/reset metadata, cancel the private child context, drain events,
+and release the shared concurrency slot. Ordinary transient retries are unchanged.
+Agents can explicitly set `wait_for_quota: true`; that wait stays cancellable.
+
+- Red regression: the production runner consumed a one-second caller deadline
+  when a fixture provider reported a quota reset one hour away.
+- Green coverage: early return without retry, next-run slot reuse, explicit wait
+  cancellation, invalid/missing reset timestamps, frontmatter validation,
+  foreground and background RPC results, and defensive quota snapshot copying.
+- Live Claude: `claude-agent/haiku` reported a quota reset at
+  `2026-11-12T14:00:00Z`. The quota-specific smoke check returned in 0.77 seconds,
+  confirming the earlier timeout was a quota wait rather than a slow response.
+  Run against a quota-exhausted account with:
+
+  ```sh
+  TAU_SUBAGENT_LIVE_MODEL=claude-agent/haiku TAU_SUBAGENT_EXPECT_QUOTA=1 \
+    go test ./internal/subagent -run '^TestLiveProviderSmoke$' -v -count=1
+  ```
+
+Quota failure is not a continuation handle. Child histories remain ephemeral;
+persisting/resuming them is deliberately not part of this change.
+
+Final gates for this change passed: `go test ./...`,
+`go test -race -count=20 ./...`, `go vet ./...`, `golangci-lint run ./...`
+(0 issues), plugin build, `git diff --check`, and all 11 executable-host
+CLI/JSON/RPC/TUI checks in `scripts/verify-hosts.py`.

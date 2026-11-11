@@ -20,12 +20,13 @@ import (
 // Agent is a child configuration loaded from a Markdown file. Frontmatter holds
 // the configuration and the body is the system prompt.
 type Agent struct {
-	Name        string   `yaml:"name"`
-	Description string   `yaml:"description"`
-	Model       string   `yaml:"model"`
-	Thinking    string   `yaml:"thinking"`
-	Tools       []string `yaml:"tools"`
-	Prompt      string   `yaml:"-"`
+	WaitForQuota bool     `yaml:"wait_for_quota"`
+	Name         string   `yaml:"name"`
+	Description  string   `yaml:"description"`
+	Model        string   `yaml:"model"`
+	Thinking     string   `yaml:"thinking"`
+	Tools        []string `yaml:"tools"`
+	Prompt       string   `yaml:"-"`
 }
 
 var agentName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)

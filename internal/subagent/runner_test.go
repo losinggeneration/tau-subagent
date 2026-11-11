@@ -591,7 +591,7 @@ func TestCollectBoundsAndMissingEnd(t *testing.T) {
 	events <- sdk.Event{Type: "error", Payload: map[string]any{"message": strings.Repeat("x", 10000)}}
 	events <- sdk.Event{Type: "error", Payload: map[string]any{"message": "another"}}
 	close(events)
-	_, err := collect(events, func(string) {})
+	_, err := collect(events, func(string) {}, func() {}, false)
 	if err == nil || len(err.Error()) > maxProgressBytes+100 {
 		t.Fatalf("unbounded failure: %v", err)
 	}
@@ -773,6 +773,13 @@ func TestLiveProviderSmoke(t *testing.T) {
 	}()
 	req := Request{Agent: Agent{Name: "smoke", Model: model, Tools: []string{"read"}, Prompt: "Follow the task. Do not use tools."}, Task: "Reply only SUBAGENT_SMOKE_OK.", CWD: t.TempDir()}
 	result, err := runner.Run(ctx, req, nil)
+	if os.Getenv("TAU_SUBAGENT_EXPECT_QUOTA") == "1" {
+		if !errors.Is(err, ErrQuotaLimited) || result.Quota == nil || result.Quota.ResetsAt == "" {
+			t.Fatal("expected a quota failure with provider reset time")
+		}
+		t.Logf("live quota returned promptly; provider=%s resets_at=%s", result.Quota.Provider, result.Quota.ResetsAt)
+		return
+	}
 	if err != nil {
 		t.Fatal("live delegation failed; inspect provider configuration without exposing credentials")
 	}
@@ -842,4 +849,96 @@ func (b observedBody) Read(buffer []byte) (int, error) {
 		b.observed()
 	}
 	return n, err
+}
+
+func TestQuotaWaitReturnsEarlyAndReleasesSlot(t *testing.T) {
+	reset := time.Now().Add(time.Hour).Truncate(time.Second)
+	var calls atomic.Int32
+	p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		if calls.Add(1) == 1 {
+			return nil, &ai.ClaudeAgentUsageLimitError{Message: "fixture limit", ResetsAt: reset}
+		}
+		return textMessage("next task"), nil
+	})
+	runner := fixtureRunner(t, p, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	req := fixtureRequest(t)
+	result, err := runner.Run(ctx, req, nil)
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("quota wait consumed the caller deadline")
+	}
+	if err == nil || !strings.Contains(err.Error(), "quota") {
+		t.Fatalf("expected quota failure: %v", err)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), reset.UTC().Format(time.RFC3339)) {
+		t.Fatalf("quota reset missing: %s", encoded)
+	}
+	if calls.Load() != 1 {
+		t.Fatal("quota run retried before returning")
+	}
+	next, err := runner.Run(deadline(t), req, nil)
+	if err != nil || next.Output != "next task" {
+		t.Fatalf("quota wait retained slot: %+v %v", next, err)
+	}
+}
+
+func TestExplicitQuotaWaitRemainsCancellable(t *testing.T) {
+	var calls atomic.Int32
+	p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		calls.Add(1)
+		return nil, &ai.ClaudeAgentUsageLimitError{Message: "fixture quota", ResetsAt: time.Now().Add(time.Hour)}
+	})
+	runner := fixtureRunner(t, p, 1)
+	req := fixtureRequest(t)
+	req.Agent.WaitForQuota = true
+	ctx, cancel := context.WithCancel(deadline(t))
+	defer cancel()
+	waiting := make(chan struct{})
+	var once sync.Once
+	done := make(chan error, 1)
+	go func() {
+		_, err := runner.Run(ctx, req, func(context.Context, string) { once.Do(func() { close(waiting) }) })
+		done <- err
+	}()
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal("quota wait not reported")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("opted-in wait returned early: %v", err)
+	default:
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrCancelled) || errors.Is(err, ErrQuotaLimited) {
+			t.Fatalf("explicit cancellation misclassified: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("explicit wait ignored cancellation")
+	}
+	if calls.Load() != 1 {
+		t.Fatal("quota provider retried before reset")
+	}
+}
+
+func TestQuotaMetadataRejectsInvalidReset(t *testing.T) {
+	for _, reset := range []string{"", "not-a-time", "0001-01-01T00:00:00Z"} {
+		events := make(chan sdk.Event, 2)
+		events <- sdk.Event{Type: "usage_limit_wait", Payload: map[string]any{"provider": "probe", "resets_at": reset}}
+		events <- sdk.Event{Type: "session_end", Payload: map[string]any{"aborted": true}}
+		close(events)
+		var declined bool
+		result, err := collect(events, func(string) {}, func() { declined = true }, false)
+		if !declined || !errors.Is(err, ErrQuotaLimited) || errors.Is(err, ErrCancelled) || result.Quota == nil || result.Quota.ResetsAt != "" {
+			t.Fatalf("invalid reset not handled: %+v %v", result, err)
+		}
+	}
 }

@@ -453,6 +453,9 @@ func (r *Runs) Close(ctx context.Context) error {
 func snapshot(entry *runEntry) Run {
 	run := entry.Run
 	run.Result.Usage = maps.Clone(run.Result.Usage)
+	if run.Result.Quota != nil {
+		run.Result.Quota = new(*run.Result.Quota)
+	}
 	return run
 }
 

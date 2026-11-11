@@ -516,3 +516,52 @@ func TestBuiltPluginHostSmoke(t *testing.T) {
 	delegate()
 	t.Logf("native subprocess load, scoped SDK dispatch, unscoped rejection and staged reload passed; live delegation: %t", liveModel != "")
 }
+
+func TestQuotaFailureThroughForegroundAndBackground(t *testing.T) {
+	reset := time.Now().Add(time.Hour).Truncate(time.Second)
+	p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		return nil, &ai.ClaudeAgentUsageLimitError{Message: "fixture limit", ResetsAt: reset}
+	})
+	runner := fixtureRunner(t, p, 1)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "worker.md"), []byte("---\nmodel: probe/worker\ntools: [read]\n---\nWork."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := testServer(t, runner, dir, nil)
+	for _, background := range []bool{false, true} {
+		args, err := json.Marshal(map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "background": background})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := server.ExecuteTool(deadline(t), &proto.ToolCall{ToolName: "subagent", SessionId: "parent", Arguments: string(args)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var run Run
+		if err := json.Unmarshal([]byte(response.StructuredContent), &run); err != nil {
+			t.Fatal(err)
+		}
+		if background {
+			run = waitRun(t, server.runs, "parent", run.ID)
+			response, err = server.ExecuteTool(deadline(t), &proto.ToolCall{ToolName: "subagent_run", SessionId: "parent", Arguments: fmt.Sprintf(`{"id":%q,"action":"result"}`, run.ID)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(response.StructuredContent), &run); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !response.IsError || run.State != "failed" || run.Result.Quota == nil || run.Result.Quota.ResetsAt != reset.UTC().Format(time.RFC3339) || !strings.Contains(response.Output, reset.UTC().Format(time.RFC3339)) {
+			t.Fatalf("quota misreported: %+v %+v", response, run)
+		}
+		snapshot, err := server.runs.Lookup("parent", run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot.Result.Quota.ResetsAt = "changed"
+		retained, err := server.runs.Lookup("parent", run.ID)
+		if err != nil || retained.Result.Quota.ResetsAt == "changed" {
+			t.Fatal("quota snapshot shares mutable state")
+		}
+	}
+}

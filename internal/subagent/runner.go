@@ -23,6 +23,9 @@ const (
 // ErrCancelled reports a run stopped by its caller or plugin shutdown.
 var ErrCancelled = errors.New("run cancelled")
 
+// ErrQuotaLimited reports a provider quota wait declined by this child.
+var ErrQuotaLimited = errors.New("child quota limit reached")
+
 // RuntimeOptions supplies instance configuration for a child. It must be safe
 // to call concurrently and must not mutate process environment or registries.
 type RuntimeOptions func(context.Context, string) (sdk.RuntimeOptions, error)
@@ -60,8 +63,16 @@ type Request struct {
 	CWD       string
 }
 
+// QuotaLimit contains safe retry timing reported by the SDK. It isn't a promise
+// that the provider will admit a request at that time.
+type QuotaLimit struct {
+	Provider string `json:"provider,omitempty"`
+	ResetsAt string `json:"resets_at,omitempty"`
+}
+
 // Result retains bounded output and usage only when the SDK reports it.
 type Result struct {
+	Quota           *QuotaLimit    `json:"quota,omitempty"`
 	Output          string         `json:"output"`
 	Truncated       bool           `json:"truncated,omitempty"`
 	Usage           map[string]any `json:"usage,omitempty"`
@@ -119,7 +130,9 @@ func (r *Runner) Run(ctx context.Context, req Request, progress Progress) (resul
 	if ctx.Err() != nil {
 		return result, errors.Join(ErrCancelled, ctx.Err())
 	}
-	child, err := r.openChild(ctx, req)
+	childCtx, stopChild := context.WithCancel(ctx)
+	defer stopChild()
+	child, err := r.openChild(childCtx, req)
 	if err != nil {
 		return result, err
 	}
@@ -129,12 +142,16 @@ func (r *Runner) Run(ctx context.Context, req Request, progress Progress) (resul
 			r.recordCleanup(closeErr)
 		}
 	}()
-	events, err := child.session.SendText(ctx, req.Task)
+	events, err := child.session.SendText(childCtx, req.Task)
 	if err != nil {
 		return result, fmt.Errorf("send task: %w", err)
 	}
 	report, stop := startProgress(ctx, progress)
-	result, err = collect(events, report)
+	declineQuota := func() {}
+	if !req.Agent.WaitForQuota {
+		declineQuota = stopChild
+	}
+	result, err = collect(events, report, declineQuota, req.Agent.WaitForQuota)
 	result.ProgressDropped = stop()
 	if ctx.Err() != nil || r.ctx.Err() != nil {
 		err = errors.Join(err, ErrCancelled, context.Cause(ctx), context.Cause(r.ctx))
@@ -225,11 +242,29 @@ func (r *Runner) openChild(ctx context.Context, req Request) (*child, error) {
 	return c, nil
 }
 
-func collect(events <-chan sdk.Event, report func(string)) (result Result, err error) {
+func collect(events <-chan sdk.Event, report func(string), declineQuota func(), waitForQuota bool) (result Result, err error) {
 	ended := false
 	for event := range events {
 		payload, _ := event.Payload.(map[string]any)
 		switch event.Type {
+		case "usage_limit_wait":
+			report("provider quota limit reached")
+			if !waitForQuota && result.Quota == nil {
+				provider, _ := payload["provider"].(string)
+				quota := &QuotaLimit{Provider: truncate(provider, maxProgressBytes)}
+				if raw, ok := payload["resets_at"].(string); ok {
+					if reset, parseErr := time.Parse(time.RFC3339, raw); parseErr == nil && !reset.IsZero() {
+						quota.ResetsAt = reset.UTC().Format(time.RFC3339)
+					}
+				}
+				result.Quota = quota
+				quotaErr := ErrQuotaLimited
+				if quota.ResetsAt != "" {
+					quotaErr = fmt.Errorf("%w; provider reports reset at %s", ErrQuotaLimited, quota.ResetsAt)
+				}
+				err = errors.Join(err, quotaErr)
+				declineQuota()
+			}
 		case "tool_call":
 			report(fmt.Sprintf("running tool: %v", payload["name"]))
 		case "tool_result":
@@ -261,7 +296,7 @@ func collect(events <-chan sdk.Event, report func(string)) (result Result, err e
 			}
 		case "session_end":
 			ended = true
-			if payload["aborted"] == true {
+			if payload["aborted"] == true && result.Quota == nil {
 				err = errors.Join(err, ErrCancelled)
 			}
 		}

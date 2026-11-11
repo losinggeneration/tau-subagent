@@ -35,6 +35,16 @@ func TestAgentDefinitions(t *testing.T) {
 			}
 		})
 	}
+	waiting, err := ParseAgent([]byte(strings.Replace(validAgent, "thinking: low", "wait_for_quota: true", 1)))
+	if err != nil || !waiting.WaitForQuota {
+		t.Fatalf("explicit quota waiting not accepted: %+v %v", waiting, err)
+	}
+	if a.WaitForQuota {
+		t.Fatal("quota waiting enabled by default")
+	}
+	if _, err := ParseAgent([]byte(strings.Replace(validAgent, "thinking: low", "wait_for_quota: later", 1))); err == nil {
+		t.Fatal("invalid quota wait policy accepted")
+	}
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "researcher.md"), []byte(validAgent), 0o600); err != nil {
 		t.Fatal(err)
