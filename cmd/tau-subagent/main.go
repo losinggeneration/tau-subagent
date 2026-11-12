@@ -44,7 +44,7 @@ func run() (err error) {
 	if err != nil {
 		return errors.Join(err, cleanup())
 	}
-	runs, err := subagent.NewRuns(runner, filepath.Join(filepath.Dir(agentsDir), "subagent", "runs.json"))
+	runs, err := subagent.NewRuns(runner, subagent.MetadataPath(filepath.Dir(agentsDir), os.Getppid()))
 	if err != nil {
 		return errors.Join(err, cleanup())
 	}

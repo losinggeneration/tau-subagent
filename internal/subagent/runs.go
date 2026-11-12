@@ -21,7 +21,7 @@ import (
 const maxRuns = 128
 const maxQueued = 64
 
-var errMetadataOwned = errors.New("run metadata is owned by another plugin instance; retry after it shuts down")
+var errMetadataOwned = errors.New("this host's run metadata is owned by its previous plugin instance; retry after reload completes")
 
 // Run records ownership and state without retaining the task or agent prompt.
 type Run struct {
@@ -540,4 +540,11 @@ func (r *Runs) restore() error {
 		r.order = append(r.order, run.ID)
 	}
 	return nil
+}
+
+// MetadataPath scopes lifecycle metadata to the Tau process spawning the plugin.
+// Reloaded plugins share a parent PID; independent Tau processes never share a lock.
+// A full host restart does not recover a previous host's run registry.
+func MetadataPath(config string, hostPID int) string {
+	return filepath.Join(config, "subagent", fmt.Sprintf("host-%d", hostPID), "runs.json")
 }

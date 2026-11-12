@@ -618,3 +618,18 @@ func TestShutdownJoinsPendingCompletion(t *testing.T) {
 		t.Fatalf("shutdown lost retrieval fallback: %+v %v", status, err)
 	}
 }
+
+func TestIndependentHostsShareConfigurationWithoutRegistryContention(t *testing.T) {
+	p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		return textMessage("host-local result"), nil
+	})
+	config := t.TempDir()
+	first := testRuns(t, fixtureRunner(t, p, 1), MetadataPath(config, 101))
+	second := testRuns(t, fixtureRunner(t, p, 1), MetadataPath(config, 202))
+	for _, registry := range []*Runs{first, second} {
+		run, err := registry.Foreground(deadline(t), "parent", fixtureRequest(t), nil)
+		if err != nil || run.State != "succeeded" {
+			t.Fatalf("independent host blocked: %+v %v", run, err)
+		}
+	}
+}

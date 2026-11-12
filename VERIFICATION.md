@@ -56,8 +56,8 @@ were found by running the actual RPC host.
 A staged instance starts in standby when the metadata file is locked. It doesn't
 read or write the live snapshot, including on lifecycle events or shutdown.
 Delegation and management calls retry exclusive ownership; after handoff they
-restore the previous owner's final metadata. Separate simultaneously active
-instances still need separate Tau configuration directories.
+restore the previous owner's final metadata. Independent Tau hosts use separate PID-scoped paths under the same configuration
+directory; only reload generations within one host coordinate file ownership.
 
 ## Executed checks
 
@@ -340,3 +340,27 @@ preservation of unrelated work, and explicit reporting of unrun validation.
 tool boundaries, prompt requirements, and registration discovery. Full tests,
 race ×20, vet and lint pass. The profile was installed without overwriting an
 existing file; no live coding task was launched or shell access enabled.
+
+## Host-local registries and live coder retry
+
+The live coder call exposed an incorrect config-global metadata lock. Independent
+Tau hosts must each own a plugin and registry. `MetadataPath` now scopes run
+metadata by the spawning host PID; staged reloads within that host still share
+one host-local path. The legacy global snapshot is neither read nor modified.
+`TestIndependentHostsShareConfigurationWithoutRegistryContention` first failed
+because the second host's registry couldn't execute. It now passes. The executable
+script starts two RPC hosts on the same config, delegates and retrieves from both,
+then reloads one and verifies host-local metadata restoration while its sibling
+retains its in-memory result. All 15 executable checks pass, alongside tests,
+race ×20, vet, lint and build. Old PID-scoped metadata is not garbage-collected;
+a full host restart normally starts a fresh namespace, and PID reuse can restore
+old lifecycle records (never prior output or history).
+
+Before this fix, the direct tool call here was blocked before provider execution
+by another live Tau instance. Without stopping it, a temporary isolated executable
+check used the installed coder definition and actual credentials. Opus returned
+a quota error with reset timing and the plain-text Sol retry hint. The parent
+made a second call explicitly selecting `openai-codex/gpt-6.1-sol`; it succeeded
+with `CODER_FALLBACK_OK`. The temporary test directory was removed. A missing
+temporary host executable was rebuilt by path first. No automatic fallback or
+shell-capable child was enabled.

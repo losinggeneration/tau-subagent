@@ -255,11 +255,38 @@ def check_rpc(command, env, cwd, provider, config):
             elif operation == "switch":
                 failed = [f for f in rpc.prompt("RESULT " + run_id) if f.get("type") == "tool_result"][-1]
                 assert failed.get("is_error") and "not found" in failed["output"], failed
-            records = json.loads((config / "subagent" / "runs.json").read_text())
+            records = json.loads((config / "subagent" / ("host-" + str(rpc.process.pid)) / "runs.json").read_text())
             assert next(r for r in records if r["id"] == run_id)["state"] == "cancelled", records
             print("PASS RPC background " + operation + " closes observed in-flight provider request", flush=True)
     finally:
         rpc.close()
+
+
+def check_independent_hosts(command, env, cwd, config):
+    first = RPC(command, env, cwd)
+    second = RPC(command, env, cwd)
+    try:
+        runs = []
+        for rpc in (first, second):
+            frames = rpc.prompt("BACKGROUND_FINISH")
+            run_id = json.loads(tool_result(frames)["output"])["id"]
+            deadline = time.monotonic() + 10
+            while json.loads(tool_result(rpc.prompt("STATUS " + run_id))["output"])["state"] != "succeeded":
+                assert time.monotonic() < deadline, "independent child failed to finish"
+            runs.append(run_id)
+        for rpc, run_id in zip((first, second), runs):
+            assert "CHILD_RESULT_OK" in tool_result(rpc.prompt("RESULT " + run_id))["output"]
+        first.command("slash_command", {"name": "reload", "args": "tau-subagent"})
+        restored = [f for f in first.prompt("RESULT " + runs[0]) if f.get("type") == "tool_result"][-1]
+        assert restored.get("is_error") and "result unavailable after plugin restart" in restored["output"], restored
+        assert "CHILD_RESULT_OK" in tool_result(second.prompt("RESULT " + runs[1]))["output"]
+        assert "CHILD_RESULT_OK" in json.dumps(tool_result(first.prompt("FOREGROUND")))
+        for rpc in (first, second):
+            assert (config / "subagent" / ("host-" + str(rpc.process.pid)) / "runs.json").is_file()
+        print("PASS independent Tau hosts share config without contention; reload preserves host-local metadata and leaves sibling untouched", flush=True)
+    finally:
+        first.close()
+        second.close()
 
 
 def check_notifications(command, env, cwd, provider):
@@ -377,6 +404,7 @@ def main():
             assert len(batch) == 2 and all(item["run"]["state"] == "succeeded" and item["run"]["result"]["output"] == "CHILD_RESULT_OK" for item in batch), batch
             print("PASS CLI parallel convenience uses independent retrievable runs", flush=True)
             check_rpc(command, env, cwd, provider, config)
+            check_independent_hosts(command, env, cwd, config)
             check_notifications(command, env, cwd, provider)
             check_tui(command, env, cwd, provider)
             check_tui(command, env, cwd, provider, notify=True)

@@ -205,19 +205,21 @@ The same two-execution limit applies to foreground and background calls.
 Background runs have no independent timeout: cancel them explicitly or end the
 parent session.
 
-Lifecycle metadata is written atomically to `subagent/runs.json` under the
-original Tau configuration directory, with private file permissions. Tasks,
-agent prompts, outputs, usage, credentials, and provider error details aren't
-persisted. After restart, unfinished metadata is marked `cancelled` and
-`interrupted`; no goroutine resumes. All restored records report
-`result_unavailable` because results are kept only in memory. A file lock allows
-only one plugin process to own that metadata path. A staged replacement can
-initialize while the previous instance owns it, without reading or writing the
-live snapshot. Its first delegation or management call acquires ownership and
-restores metadata after the previous instance shuts down. Calls while another
-instance owns the file fail explicitly and can be retried; they don't make the
-registry permanently unavailable. Use separate Tau configuration directories
-for simultaneously active plugin instances.
+Lifecycle metadata is written atomically to
+`subagent/host-<TAU_PID>/runs.json` under the original Tau configuration directory,
+with private file permissions. Each Tau process has its own plugin, concurrency
+limit, registry, and metadata path. Multiple Tau instances can share the same
+configuration directory without a global run lock.
+
+Tasks, prompts, outputs, usage, credentials, and provider error details aren't
+persisted. Reloaded plugin processes within the same host coordinate ownership
+of that host's metadata file: a staged replacement waits without reading or
+writing the live snapshot until the old plugin shuts down. Restored unfinished
+runs are marked `cancelled` and `interrupted`; all restored results are unavailable
+because output is memory-only. A full host restart normally gets a different PID
+and a fresh registry. Old host directories aren't automatically deleted, and PID
+reuse can expose old lifecycle records, but not previous output or conversation
+history. The legacy global `subagent/runs.json` is left untouched and isn't used.
 
 ## Execution behavior
 
