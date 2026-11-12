@@ -383,3 +383,27 @@ vet and lint pass. The executable PTY checks now hold foreground/background chil
 responses until the status-area count has appeared; both pass along with the
 existing 15 checks, yielding 17 PASS checks. No Xvfb or display server is used.
 The installed plugin is atomically replaced; existing hosts need a plugin reload.
+
+## Background-default tool interface
+
+The current `subagent` and `subagent_parallel` interfaces run in background by
+default. `foreground:true` opts into waiting for a known-quick job. The former
+`background` field is removed and rejected by strict decoding; callers must
+refresh cached schemas. `notify` remains false by default and conflicts with
+`foreground:true`. Both schemas recommend `notify:true` for background work,
+explain idle wakeup/busy follow-up, and tell the parent to continue other work or
+end its turn rather than repeatedly poll.
+
+`TestDelegationDefaultsToBackgroundAndAdvertisesForeground` first failed on the
+old schema for both tools. Four cases now verify omitted foreground with omitted
+or explicit notify, prompt handle return while a controlled child remains
+blocked, independence from launch cancellation, and the foreground/notification
+conflict. Existing foreground output/progress/interrupt and background lifecycle,
+quota, retry-model and parallel tests were migrated to the new interface.
+Historical verification sections describe the interface used at that time.
+
+Full Go tests, race count=20, vet, zero-issue lint, formatting and diff checks
+pass. All 17 executable checks pass after rebuilding the plugin; RPC background
+launch/notification fixtures omit `foreground` to exercise the real default,
+while foreground output/progress/interrupt fixtures explicitly opt in. The
+installed extension executable is atomically replaced; reload is required.

@@ -69,7 +69,7 @@ func TestForegroundPluginRPC(t *testing.T) {
 	if err != nil || len(regs.Tools) != 3 || regs.Tools[0].Name != "subagent" {
 		t.Fatalf("registrations: %v %v", regs, err)
 	}
-	args, err := json.Marshal(map[string]string{"agent": "researcher", "task": "inspect source", "cwd": t.TempDir()})
+	args, err := json.Marshal(map[string]any{"agent": "researcher", "task": "inspect source", "cwd": t.TempDir(), "foreground": true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestForegroundPluginRPC(t *testing.T) {
 	if strings.Contains(result.StructuredContent, "usage") {
 		t.Fatal("invented usage")
 	}
-	for _, arguments := range []string{`{"agent":"../researcher"}`, `{"agent":"researcher","task":"x","cwd":"relative"}`, `{"agent":"researcher","task":"x","extra":true}`, string(args) + ` {}`} {
+	for _, arguments := range []string{`{"agent":"../researcher"}`, `{"agent":"researcher","task":"x","cwd":"relative"}`, `{"agent":"researcher","task":"x","background":true}`, `{"agent":"researcher","task":"x","extra":true}`, string(args) + ` {}`} {
 		result, err := client.ExecuteTool(ctx, &proto.ToolCall{ToolName: "subagent", SessionId: "parent", Arguments: arguments})
 		if err != nil || !result.IsError {
 			t.Fatalf("invalid arguments accepted: %s %v %v", arguments, result, err)
@@ -121,7 +121,7 @@ func TestServerProgress(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cwd, "file"), []byte("data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	args, err := json.Marshal(map[string]string{"agent": "worker", "task": "read", "cwd": cwd})
+	args, err := json.Marshal(map[string]any{"agent": "worker", "task": "read", "cwd": cwd, "foreground": true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestBackgroundToolLifecycle(t *testing.T) {
 	if _, err := s.OnEvent(ctx, &proto.Event{Name: "session_start", SessionId: "parent"}); err != nil {
 		t.Fatal(err)
 	}
-	args, err := json.Marshal(map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "background": true})
+	args, err := json.Marshal(map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "foreground": false})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestSDKParentSwitchCancelsBackground(t *testing.T) {
 	if tool == nil {
 		t.Fatal("SDK did not register delegation tool")
 	}
-	result, err := tool.Execute(agent.ToolContext{Context: ctx, ToolCallID: "background", Args: map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "background": true}})
+	result, err := tool.Execute(agent.ToolContext{Context: ctx, ToolCallID: "background", Args: map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "foreground": false}})
 	if err != nil || result.IsError {
 		t.Fatalf("SDK delegation failed: %+v %v", result, err)
 	}
@@ -360,7 +360,7 @@ func TestCleanupFailureThroughPluginLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			server := NewServer(runs, dir, nil)
-			args, err := json.Marshal(map[string]string{"agent": "worker", "task": "work", "cwd": t.TempDir()})
+			args, err := json.Marshal(map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "foreground": true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -399,6 +399,7 @@ type closeFailureRuntime struct {
 func (r closeFailureRuntime) Close(ctx context.Context) error {
 	return errors.Join(r.Runtime.Close(ctx), r.cause)
 }
+
 func (r closeFailureRuntime) NewSession(ctx context.Context, options sdk.SessionOptions) (sdk.Session, error) {
 	if r.failCreation {
 		return nil, errors.New("injected session construction failure")
@@ -529,7 +530,7 @@ func TestQuotaFailureThroughForegroundAndBackground(t *testing.T) {
 	}
 	server := testServer(t, runner, dir, nil)
 	for _, background := range []bool{false, true} {
-		args, err := json.Marshal(map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "background": background})
+		args, err := json.Marshal(map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "foreground": !background})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -585,7 +586,7 @@ func TestParallelDelegationSharesLifecycle(t *testing.T) {
 	}
 	server := testServer(t, runner, dir, nil)
 	task := map[string]string{"agent": "worker", "task": "inspect", "cwd": t.TempDir()}
-	args, err := json.Marshal(map[string]any{"tasks": []any{task, task}})
+	args, err := json.Marshal(map[string]any{"tasks": []any{task, task}, "foreground": true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,7 +625,7 @@ func TestParallelDelegationSharesLifecycle(t *testing.T) {
 			t.Fatalf("batch bypassed lifecycle: %+v %v", run, err)
 		}
 	}
-	for _, invalid := range []string{`{"tasks":[]}`, `{"tasks":[{"agent":"missing","task":"x","cwd":"/tmp"}]}`, `{"tasks":[{"agent":"worker","task":"x","cwd":"relative"}]}`, `{"tasks":[{"agent":"worker","task":"x","cwd":"/tmp"}],"notify":true}`} {
+	for _, invalid := range []string{`{"tasks":[]}`, `{"tasks":[{"agent":"missing","task":"x","cwd":"/tmp"}]}`, `{"tasks":[{"agent":"worker","task":"x","cwd":"relative"}]}`, `{"tasks":[{"agent":"worker","task":"x","cwd":"/tmp"}],"notify":true,"foreground":true}`, `{"tasks":[{"agent":"worker","task":"x","cwd":"/tmp"}],"background":true}`} {
 		response, err := server.ExecuteTool(deadline(t), &proto.ToolCall{ToolName: "subagent_parallel", SessionId: "parent", Arguments: invalid})
 		if err != nil || !response.IsError {
 			t.Fatalf("invalid batch accepted: %+v %v", response, err)
@@ -643,7 +644,7 @@ func TestBackgroundParallelReturnsIndependentManagementHandles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(server.agentsDir, "worker.md"), []byte("---\nmodel: probe/worker\ntools: [read]\n---\nWork."), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	args, err := json.Marshal(map[string]any{"background": true, "tasks": []any{map[string]string{"agent": "worker", "task": "a", "cwd": t.TempDir()}, map[string]string{"agent": "worker", "task": "b", "cwd": t.TempDir()}}})
+	args, err := json.Marshal(map[string]any{"foreground": false, "tasks": []any{map[string]string{"agent": "worker", "task": "a", "cwd": t.TempDir()}, map[string]string{"agent": "worker", "task": "b", "cwd": t.TempDir()}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -791,10 +792,10 @@ func TestPerCallModelOverride(t *testing.T) {
 			args := task
 			tool := "subagent"
 			if parallel {
-				args = map[string]any{"tasks": []any{task}, "background": background}
+				args = map[string]any{"tasks": []any{task}, "foreground": !background}
 				tool = "subagent_parallel"
 			} else {
-				args["background"] = background
+				args["foreground"] = !background
 			}
 			encoded, err := json.Marshal(args)
 			if err != nil {
@@ -824,7 +825,7 @@ func TestPerCallModelOverride(t *testing.T) {
 			}
 		}
 	}
-	args, err := json.Marshal(map[string]string{"agent": "worker", "task": "default", "cwd": t.TempDir()})
+	args, err := json.Marshal(map[string]any{"agent": "worker", "task": "default", "cwd": t.TempDir(), "foreground": true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -863,7 +864,7 @@ func TestInvalidPerCallModelOverride(t *testing.T) {
 			}
 		}
 	}
-	args, err := json.Marshal(map[string]string{"agent": "worker", "task": "work", "cwd": t.TempDir(), "model": "probe/does-not-exist"})
+	args, err := json.Marshal(map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "model": "probe/does-not-exist", "foreground": true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -884,7 +885,7 @@ func TestRetrySuggestionsReachForegroundAndBackgroundResults(t *testing.T) {
 				t.Fatal(err)
 			}
 			server := testServer(t, fixtureRunner(t, p, 1), dir, nil)
-			args, err := json.Marshal(map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "background": background})
+			args, err := json.Marshal(map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir(), "foreground": !background})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -947,5 +948,81 @@ func TestModelOverrideRetainsDefaultAsRetryCandidate(t *testing.T) {
 	original, err := LoadAgent(dir, "worker")
 	if err != nil || original.Model != "zai/glm-5.3-flash" || len(original.AlternativeModels) != 1 {
 		t.Fatalf("override rewrote definition: %+v %v", original, err)
+	}
+}
+
+func TestDelegationDefaultsToBackgroundAndAdvertisesForeground(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		for _, notify := range []bool{false, true} {
+			t.Run(fmt.Sprintf("parallel=%t/notify=%t", parallel, notify), func(t *testing.T) {
+				started := make(chan struct{})
+				p := fixture(t, func(ctx context.Context, _ *ai.Model, _ *ai.Context, _ ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+					close(started)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				})
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "worker.md"), []byte("---\nmodel: probe/worker\ntools: [read]\n---\nWork."), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				server := testServer(t, fixtureRunner(t, p, 1), dir, nil)
+				regs, err := server.ListRegistrations(t.Context(), &proto.ListRegistrationsRequest{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tool := "subagent"
+				args := map[string]any{"agent": "worker", "task": "work", "cwd": t.TempDir()}
+				if parallel {
+					tool = "subagent_parallel"
+					args = map[string]any{"tasks": []any{args}}
+				}
+				for _, reg := range regs.Tools {
+					if reg.Name == tool {
+						var props map[string]map[string]any
+						if err := json.Unmarshal([]byte(reg.Parameters["properties"]), &props); err != nil {
+							t.Fatal(err)
+						}
+						if props["foreground"]["default"] != false || props["background"] != nil {
+							t.Fatalf("wrong mode schema: %s", reg.Parameters["properties"])
+						}
+						if !strings.Contains(fmt.Sprint(props["notify"]["description"]), "poll") {
+							t.Fatal("notification guidance missing")
+						}
+					}
+				}
+				if notify {
+					args["notify"] = true
+				}
+				data, err := json.Marshal(args)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(deadline(t))
+				defer cancel()
+				response, err := server.ExecuteTool(ctx, &proto.ToolCall{ToolName: tool, SessionId: "parent", Arguments: string(data)})
+				if err != nil || response.IsError {
+					t.Fatalf("default launch: %v %v", response, err)
+				}
+				cancel()
+				select {
+				case <-started:
+				case <-deadline(t).Done():
+					t.Fatal("default background didn't start")
+				}
+				if !strings.Contains(response.Output, `"id":`) {
+					t.Fatal("launch didn't return handle")
+				}
+				args["notify"] = true
+				args["foreground"] = true
+				data, err = json.Marshal(args)
+				if err != nil {
+					t.Fatal(err)
+				}
+				response, err = server.ExecuteTool(deadline(t), &proto.ToolCall{ToolName: tool, SessionId: "parent", Arguments: string(data)})
+				if err != nil || !response.IsError || !strings.Contains(response.Output, "notify conflicts with foreground:true") {
+					t.Fatalf("foreground notify accepted: %v %v", response, err)
+				}
+			})
+		}
 	}
 }

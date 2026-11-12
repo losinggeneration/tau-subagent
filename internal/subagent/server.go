@@ -66,15 +66,16 @@ func (s *Server) ListRegistrations(context.Context, *proto.ListRegistrationsRequ
 	}
 	agentSchema := string(encoded)
 	modelSchema := `{"type":"string","description":"Optional provider/model override for this child only. Omit to use the agent default; useful when retrying after provider quota exhaustion.","pattern":"^[^/\\s]+/[^\\s]+$"}`
+	modeSchema := `"foreground":{"type":"boolean","default":false,"description":"Default false: return a background run ID immediately so the parent tool call need not wait. Set true only for known-quick jobs to wait for the result; long jobs risk parent tool-call timeout. Conflicts with notify:true."},"notify":{"type":"boolean","default":false,"description":"Prefer true for background work: sends one completion with the result per child to the originating parent, starting a new turn if idle or queuing a follow-up if busy. Continue other work or end your turn after launching; do not repeatedly poll status/result. Conflicts with foreground:true. Cancelled runs do not notify. False requires explicit result retrieval."}`
 	return &proto.Registrations{EventSubscriptions: []string{"session_start", "session_shutdown"}, Tools: []*proto.ToolRegistration{{
-		Name: "subagent", Description: "Delegate to an independent child session, in the foreground or background. The working directory is not a sandbox.",
-		Parameters: map[string]string{"type": "object", "required": `["agent","task","cwd"]`, "additionalProperties": "false", "properties": `{"agent":` + agentSchema + `,"model":` + modelSchema + `,"task":{"type":"string"},"cwd":{"type":"string","description":"Absolute child working directory."},"background":{"type":"boolean","description":"Return a run ID promptly; retrieve the result explicitly."},"notify":{"type":"boolean","description":"Send one completion message to the originating parent and start or join a turn. Requires background."}}`},
+		Name: "subagent", Description: "Delegate to an independent child session. Runs in background by default; prefer notify:true to act on completion without polling. Use foreground:true only for known-quick jobs. The working directory is not a sandbox.",
+		Parameters: map[string]string{"type": "object", "required": `["agent","task","cwd"]`, "additionalProperties": "false", "properties": `{"agent":` + agentSchema + `,"model":` + modelSchema + `,"task":{"type":"string"},"cwd":{"type":"string","description":"Absolute child working directory."},` + modeSchema + `}`},
 	}, {
 		Name: "subagent_run", Description: "Query status, retrieve a result, or cancel an originating session's run by ID.",
 		Parameters: map[string]string{"type": "object", "required": `["id","action"]`, "additionalProperties": "false", "properties": `{"id":{"type":"string"},"action":{"type":"string","enum":["status","result","cancel"]}}`},
 	}, {
-		Name: "subagent_parallel", Description: "Delegate 1–16 independent tasks under the same concurrency limit; results keep input order.",
-		Parameters: map[string]string{"type": "object", "required": `["tasks"]`, "additionalProperties": "false", "properties": `{"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["agent","task","cwd"],"additionalProperties":false,"properties":{"agent":` + agentSchema + `,"model":` + modelSchema + `,"task":{"type":"string"},"cwd":{"type":"string"}}}},"background":{"type":"boolean"},"notify":{"type":"boolean","description":"One completion per background child."}}`},
+		Name: "subagent_parallel", Description: "Delegate 1–16 independent tasks in background by default; results keep input order. Prefer notify:true; use foreground:true only for known-quick jobs.",
+		Parameters: map[string]string{"type": "object", "required": `["tasks"]`, "additionalProperties": "false", "properties": `{"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["agent","task","cwd"],"additionalProperties":false,"properties":{"agent":` + agentSchema + `,"model":` + modelSchema + `,"task":{"type":"string"},"cwd":{"type":"string"}}}},` + modeSchema + `}`},
 	}}}, nil
 }
 
@@ -121,7 +122,7 @@ func (s *Server) ExecuteTool(ctx context.Context, call *proto.ToolCall) (*proto.
 		Model      *string `json:"model"`
 		Task       string  `json:"task"`
 		CWD        string  `json:"cwd"`
-		Background bool    `json:"background"`
+		Foreground bool    `json:"foreground"`
 		Notify     bool    `json:"notify"`
 	}
 	if err := decodeArguments(call.Arguments, &args); err != nil {
@@ -131,11 +132,11 @@ func (s *Server) ExecuteTool(ctx context.Context, call *proto.ToolCall) (*proto.
 	if err != nil {
 		return failure(err)
 	}
-	if args.Notify && !args.Background {
-		return failure(errors.New("notify requires background"))
+	if args.Notify && args.Foreground {
+		return failure(errors.New("notify conflicts with foreground:true"))
 	}
 	req := Request{Agent: a, Task: args.Task, CWD: args.CWD, Notify: args.Notify}
-	if args.Background {
+	if !args.Foreground {
 		run, err := s.runs.Launch(ctx, call.SessionId, req)
 		if err != nil {
 			return failure(err)
@@ -241,7 +242,7 @@ func (s *Server) parallel(ctx context.Context, call *proto.ToolCall) (*proto.Too
 			Task  string  `json:"task"`
 			CWD   string  `json:"cwd"`
 		} `json:"tasks"`
-		Background bool `json:"background"`
+		Foreground bool `json:"foreground"`
 		Notify     bool `json:"notify"`
 	}
 	failure := func(err error) (*proto.ToolResult, error) {
@@ -254,8 +255,8 @@ func (s *Server) parallel(ctx context.Context, call *proto.ToolCall) (*proto.Too
 	if len(args.Tasks) < 1 || len(args.Tasks) > 16 {
 		return failure(errors.New("tasks must contain 1–16 requests"))
 	}
-	if args.Notify && !args.Background {
-		return failure(errors.New("notify requires background"))
+	if args.Notify && args.Foreground {
+		return failure(errors.New("notify conflicts with foreground:true"))
 	}
 	requests := make([]Request, len(args.Tasks))
 	for i, task := range args.Tasks {
@@ -279,7 +280,7 @@ func (s *Server) parallel(ctx context.Context, call *proto.ToolCall) (*proto.Too
 	execute := func(i int) {
 		var run Run
 		var err error
-		if args.Background {
+		if !args.Foreground {
 			run, err = s.runs.Launch(ctx, call.SessionId, requests[i])
 		} else {
 			var progress Progress
@@ -296,7 +297,7 @@ func (s *Server) parallel(ctx context.Context, call *proto.ToolCall) (*proto.Too
 			run, err = s.runs.Foreground(ctx, call.SessionId, requests[i], progress)
 			run.Result.ProgressDropped += dropped
 		}
-		if args.Background {
+		if !args.Foreground {
 			run.Result = Result{}
 		}
 		results[i].Run = run
@@ -304,7 +305,7 @@ func (s *Server) parallel(ctx context.Context, call *proto.ToolCall) (*proto.Too
 			results[i].Error = truncate(err.Error(), maxProgressBytes)
 		}
 	}
-	if args.Background {
+	if !args.Foreground {
 		for i := range requests {
 			execute(i)
 		}
@@ -317,7 +318,7 @@ func (s *Server) parallel(ctx context.Context, call *proto.ToolCall) (*proto.Too
 	}
 	failed := false
 	for _, item := range results {
-		failed = failed || item.Error != "" || !args.Background && item.Run.State != "succeeded"
+		failed = failed || item.Error != "" || args.Foreground && item.Run.State != "succeeded"
 	}
 	encoded, err := json.Marshal(results)
 	if err != nil {

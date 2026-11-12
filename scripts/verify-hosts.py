@@ -87,12 +87,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif tools:
                 self.text("PARENT_DONE " + str(tools[-1]["content"]))
             elif task == "PARALLEL":
-                self.tool("subagent_parallel", {"tasks": [{"agent": "worker", "task": "inspect", "cwd": str(self.server.cwd)} for _ in range(2)]})
+                self.tool("subagent_parallel", {"tasks": [{"agent": "worker", "task": "inspect", "cwd": str(self.server.cwd)} for _ in range(2)], "foreground": True})
             elif task.startswith(("STATUS ", "RESULT ", "CANCEL ")):
                 action, run_id = task.split(" ", 1)
                 self.tool("subagent_run", {"id": run_id, "action": action.lower()})
             else:
-                self.tool("subagent", {"agent": "worker", "task": "BLOCK" if task in ("LAUNCH", "FOREGROUND_BLOCK") else "inspect", "cwd": str(self.server.cwd), "background": task in ("LAUNCH", "BACKGROUND_FINISH", "NOTIFY"), "notify": task == "NOTIFY"})
+                arguments = {"agent": "worker", "task": "BLOCK" if task in ("LAUNCH", "FOREGROUND_BLOCK") else "inspect", "cwd": str(self.server.cwd)}
+                if task not in ("LAUNCH", "BACKGROUND_FINISH", "NOTIFY"):
+                    arguments["foreground"] = True
+                if task == "NOTIFY":
+                    arguments["notify"] = True
+                self.tool("subagent", arguments)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as error:

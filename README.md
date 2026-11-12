@@ -79,7 +79,8 @@ The parent model can call the `subagent` tool:
 {
   "agent": "researcher",
   "task": "Explain how this project loads configuration. Cite file paths.",
-  "cwd": "/absolute/path/to/project"
+  "cwd": "/absolute/path/to/project",
+  "notify": true
 }
 ```
 
@@ -174,9 +175,22 @@ suggest switching providers. Suggestions aren't persisted or replayed after rest
 
 ## Manage background runs
 
-Add `"background": true` to a `subagent` call to return a stable run ID without
-waiting for the child. The run uses a plugin-owned context, not the launch RPC
-context. Foreground calls also return a run ID in their structured result.
+Delegation runs in the background by default, returning a stable run ID without
+waiting for the child. Set `"notify": true` when you intend to act on completion:
+Tau delivers the result and starts an idle parent turn or queues a busy-parent
+follow-up. Continue other work or end your turn instead of repeatedly polling.
+Notification remains opt-in; if omitted or false, retrieve the result explicitly.
+
+Set `"foreground": true` only for jobs known to finish quickly. The call waits
+for the result, so long jobs risk a parent tool-call timeout. Foreground execution
+conflicts with `"notify": true`. Foreground calls also return a run ID in their
+structured result. Background runs use a plugin-owned context, not the launch
+RPC context.
+
+The former `background` argument is removed and rejected as an unknown field.
+Existing callers must remove `"background": true` or replace
+`"background": false` with `"foreground": true`. Reload the plugin to refresh
+cached tool schemas before using the new interface.
 
 Use the `subagent_run` tool to inspect or cancel a run:
 
@@ -350,8 +364,8 @@ added.
 
 ## Completion notifications
 
-Set `"background": true, "notify": true` on a delegation to request one completion
-message. The plugin addresses the originating parent explicitly and asks Tau to
+Set `"notify": true` on a default-background delegation to request one completion
+message. This conflicts with `"foreground": true`. The plugin addresses the originating parent explicitly and asks Tau to
 start an idle turn or join a busy turn as a follow-up. RPC and TUI completion
 rendering are verified. One-shot CLI hosts exit when their prompt finishes;
 notifications do not keep those processes alive.
@@ -375,13 +389,14 @@ order, each containing `run` and an optional admission `error`:
     {"agent": "researcher", "task": "Inspect configuration.", "cwd": "/project"},
     {"agent": "researcher", "task": "Inspect tests.", "cwd": "/project"}
   ],
-  "background": false
+  "notify": true
 }
 ```
 
-The batch uses the same two-execution limit and ownership rules. Foreground
-batches wait for results; background batches return independent management IDs
-and can set `notify` for one notification per child. Definitions and request
+The batch uses the same two-execution limit and ownership rules. It defaults to
+background execution with independent management IDs. Set `"notify": true` for
+one completion per child, or `"foreground": true` only for known-quick batches
+that should wait for results (the two options conflict). Definitions and request
 fields are validated before admission. Admission is not transactional: a queue,
 storage, or lifecycle failure can reject individual tasks after others start.
 Each result records that failure. Foreground cancellation applies to the whole
