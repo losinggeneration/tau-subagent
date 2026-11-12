@@ -332,7 +332,7 @@ quality. Existing hosts need a plugin reload to refresh their cached schema.
 
 ## Coding profile
 
-Added `examples/agents/coder.md` with GPT-6.1 Sol as default and Claude Opus 5.5
+Added `examples/agents/coder.md` with Claude Opus 5.5 as default and GPT-6.1 Sol
 as the sole preferred alternative. Its allowlist adds write/edit to the inspection
 tools but excludes bash. The prompt requires loaded global/project instructions,
 preservation of unrelated work, and explicit reporting of unrun validation.

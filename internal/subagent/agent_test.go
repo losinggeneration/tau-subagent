@@ -144,7 +144,7 @@ func TestBundledCoderProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.Model != "openai-codex/gpt-6.1-sol" || strings.Join(a.AlternativeModels, ",") != "claude-agent/claude-opus-5-5" {
+	if a.Model != "claude-agent/claude-opus-5-5" || strings.Join(a.AlternativeModels, ",") != "openai-codex/gpt-6.1-sol" {
 		t.Fatalf("unexpected coding models: %+v", a)
 	}
 	if strings.Join(a.Tools, ",") != "read,grep,find,ls,write,edit" {

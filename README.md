@@ -109,7 +109,7 @@ No shell-capable `worker` profile is included.
 ### Coding profile
 
 `examples/agents/coder.md` implements bounded code changes using
-`openai-codex/gpt-6.1-sol`, with `claude-agent/claude-opus-5-5` as its preferred
+`claude-agent/claude-opus-5-5`, with `openai-codex/gpt-6.1-sol` as its preferred
 alternative. A per-call `model` override can select either explicitly.
 
 The coder allows `read`, `grep`, `find`, `ls`, `write`, and `edit`, but not `bash`.
