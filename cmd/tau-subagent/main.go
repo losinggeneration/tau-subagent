@@ -67,6 +67,22 @@ func run() (err error) {
 		defer func() { err = errors.Join(err, conn.Close()) }()
 		host := proto.NewHostClient(conn)
 		identity := os.Getenv("TAU_PLUGIN_NAME")
+		statusCtx, stopStatus := context.WithCancel(context.Background())
+		statusDone := make(chan error, 1)
+		go func() {
+			statusDone <- runs.ReportStatus(statusCtx, func(ctx context.Context, message string) error {
+				ctx = metadata.AppendToOutgoingContext(ctx, "tau-plugin-name", identity)
+				_, err := host.UISetStatus(ctx, &proto.UISetStatusRequest{Key: "tau-subagent", Message: message})
+				return err
+			})
+		}()
+		defer func() {
+			stopStatus()
+			if statusErr := <-statusDone; statusErr != nil {
+				log.Printf("subagent status delivery: %v", statusErr)
+			}
+		}()
+
 		runs.SetCompletionSender(func(ctx context.Context, run subagent.Run) error {
 			response, err := json.Marshal(run)
 			if err != nil {

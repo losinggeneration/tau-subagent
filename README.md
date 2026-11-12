@@ -325,6 +325,29 @@ until progress appears in terminal output, then verifies its final response.
 Text mode prints tool calls and results but doesn't print progress events.
 No display server is required.
 
+## Running subagent status
+
+The TUI status area displays a compact host-wide summary while children are active:
+
+```text
+Subagents: 2 running · 1 queued
+```
+
+The count includes foreground and background children in this Tau instance, not
+other Tau processes. It contains no tasks, output, model names, or session details.
+A cancelling child remains running until cleanup settles. Parent switching cancels
+old work; counts clear once that work settles. The indicator disappears when idle.
+Existing tool progress and completion messages are unchanged.
+
+The plugin samples counts every 100 milliseconds and sends only changed values
+through Tau's existing status API. Short-lived states can be coalesced. Delivery
+runs outside registry locks with a one-second deadline, retries failed updates,
+and attempts to clear the indicator when the reporter stops. A disconnected or
+uncooperative host can prevent a clear; status transport errors are logged rather
+than failing otherwise successful child work. Older plugin generations must be
+reloaded to start the reporter. No widget, dashboard, or interactive controls are
+added.
+
 ## Completion notifications
 
 Set `"background": true, "notify": true` on a delegation to request one completion

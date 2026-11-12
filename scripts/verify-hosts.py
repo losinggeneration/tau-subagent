@@ -324,6 +324,7 @@ def check_tui(command, env, cwd, provider, notify=False):
     process = subprocess.Popen(command + ["NOTIFY" if notify else "FOREGROUND"], stdin=slave, stdout=slave, stderr=slave, env=env, cwd=cwd, start_new_session=True)
     os.close(slave)
     output = b""
+    status_seen = False
     try:
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
@@ -338,11 +339,16 @@ def check_tui(command, env, cwd, provider, notify=False):
                 output += data
                 if b"\x1b[6n" in data:
                     os.write(master, b"\x1b[1;1R")
-                if provider.tui_entered.is_set() and re.search(rb"running\s*tool:\s*read", re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output)):
+                status_visible = re.sub(rb"\s+", b"", re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output))
+                if b"Subagents:1running" in status_visible:
+                    if not status_seen:
+                        print("PASS TUI status area displays running subagent count", flush=True)
+                    status_seen = True
+                if provider.tui_entered.is_set() and status_seen and re.search(rb"running\s*tool:\s*read", re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output)):
                     if not provider.tui_release.is_set():
                         print("PASS TUI renders child progress before final output", flush=True)
                     provider.tui_release.set()
-                if notify and b"PARENT_DONE" in output:
+                if notify and status_seen and b"PARENT_DONE" in output:
                     provider.notify_release.set()
                 visible = re.sub(rb"\s+", b"", re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output))
                 if notify and b"AUTO_COMPLETION_ACK" in visible and b"Subagentcompletion:" in visible:

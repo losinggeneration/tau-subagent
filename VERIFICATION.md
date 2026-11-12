@@ -364,3 +364,22 @@ made a second call explicitly selecting `openai-codex/gpt-6.1-sol`; it succeeded
 with `CODER_FALLBACK_OK`. The temporary test directory was removed. A missing
 temporary host executable was rebuilt by path first. No automatic fallback or
 shell-capable child was enabled.
+
+## Status-area subagent counts
+
+The plugin uses Host.UISetStatus with key `tau-subagent` to display host-wide
+running/queued counts, clearing the message when idle. One reporter samples every
+100 ms, coalesces unchanged states, and delivers outside registry locks under a
+one-second deadline. It retries unsuccessful updates, retains a diagnostic for
+logging, and attempts a final clear on cancellation. This is host activity, not
+a session-addressed task list; no previous-session names, tasks, or output appear.
+
+`TestStatusReportsRunningQueuedAndClears` first failed because no initial status
+was delivered. It covers foreground running work, background queueing, queued
+cancellation and idle clearing. Additional tests cover blocked delivery without
+blocking shutdown, reporter termination clearing, transient-error retry, retained
+diagnostics, and clearing after parent-switch cancellation. All tests, race ×20,
+vet and lint pass. The executable PTY checks now hold foreground/background child
+responses until the status-area count has appeared; both pass along with the
+existing 15 checks, yielding 17 PASS checks. No Xvfb or display server is used.
+The installed plugin is atomically replaced; existing hosts need a plugin reload.
