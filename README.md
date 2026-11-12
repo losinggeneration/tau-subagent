@@ -106,6 +106,19 @@ Copying profiles is explicit; installing the plugin doesn't overwrite user agent
 definitions. After copying, run `/reload tau-subagent` to refresh advertised names.
 No shell-capable `worker` profile is included.
 
+### Coding profile
+
+`examples/agents/coder.md` implements bounded code changes using
+`openai-codex/gpt-6.1-sol`, with `claude-agent/claude-opus-5-5` as its preferred
+alternative. A per-call `model` override can select either explicitly.
+
+The coder allows `read`, `grep`, `find`, `ls`, `write`, and `edit`, but not `bash`.
+It can modify files and add tests; it cannot execute tests, builds, formatters,
+or Git commands. Its result must identify validation still required. Global and
+project instructions still apply. Use the parent to run permitted validation;
+file editing is not a sandbox and can change files outside the working directory.
+Copying this profile does not enable a shell-capable worker.
+
 ### Override the model for one call
 
 Set optional `model` to a fully qualified `provider/model` identifier:

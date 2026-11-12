@@ -329,3 +329,14 @@ race ×20, vet and lint pass. Installed copies match the repository definitions.
 No additional live-provider task was launched against the user's shared run
 registry; these checks verify configuration and registration, not subjective role
 quality. Existing hosts need a plugin reload to refresh their cached schema.
+
+## Coding profile
+
+Added `examples/agents/coder.md` with GPT-6.1 Sol as default and Claude Opus 5.5
+as the sole preferred alternative. Its allowlist adds write/edit to the inspection
+tools but excludes bash. The prompt requires loaded global/project instructions,
+preservation of unrelated work, and explicit reporting of unrun validation.
+`TestBundledCoderProfile` parses the actual definition and verifies model choices,
+tool boundaries, prompt requirements, and registration discovery. Full tests,
+race ×20, vet and lint pass. The profile was installed without overwriting an
+existing file; no live coding task was launched or shell access enabled.

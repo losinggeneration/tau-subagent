@@ -137,3 +137,34 @@ func TestBundledReadOnlyAgentProfiles(t *testing.T) {
 		}
 	}
 }
+
+func TestBundledCoderProfile(t *testing.T) {
+	dir := filepath.Join("..", "..", "examples", "agents")
+	a, err := LoadAgent(dir, "coder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Model != "openai-codex/gpt-6.1-sol" || strings.Join(a.AlternativeModels, ",") != "claude-agent/claude-opus-5-5" {
+		t.Fatalf("unexpected coding models: %+v", a)
+	}
+	if strings.Join(a.Tools, ",") != "read,grep,find,ls,write,edit" {
+		t.Fatalf("unexpected coder capabilities: %v", a.Tools)
+	}
+	for _, required := range []string{"global and project instructions", "not run", "preserve unrelated work"} {
+		if !strings.Contains(a.Prompt, required) {
+			t.Fatalf("coder prompt missing %q", required)
+		}
+	}
+	regs, err := NewServer(nil, dir, nil).ListRegistrations(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range regs.Tools {
+		if tool.Name == "subagent_run" {
+			continue
+		}
+		if !strings.Contains(tool.Parameters["properties"], "coder") {
+			t.Fatalf("%s doesn't advertise coder", tool.Name)
+		}
+	}
+}
