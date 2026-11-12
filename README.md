@@ -83,6 +83,29 @@ The parent model can call the `subagent` tool:
 }
 ```
 
+### Read-only role profiles
+
+The `examples/agents/` directory contains profiles you can copy into your Tau
+configuration directory's `agents/` directory:
+
+| Profile | Use it for |
+| --- | --- |
+| `planner` | Investigate a change and return implementation steps, risks, and validation criteria |
+| `reviewer` | Inspect specified code or a supplied diff and return prioritized, actionable findings |
+| `general` | Self-contained requests, reasoning, and read-only source questions when no specialist fits |
+
+Each profile allows only `read`, `grep`, `find`, and `ls`. They cannot run tests,
+execute shell commands, or modify files through those tools. The reviewer needs a
+supplied diff for change-specific reviews because it cannot run `git diff`.
+Independent sessions and these allowlists are not filesystem sandboxes.
+
+The profiles use Z.ai GLM-5.3-Flash with the documented alternative-model shortlist;
+edit their frontmatter or use a per-call override to choose another model. They
+continue to receive global and project context instructions through the runtime.
+Copying profiles is explicit; installing the plugin doesn't overwrite user agent
+definitions. After copying, run `/reload tau-subagent` to refresh advertised names.
+No shell-capable `worker` profile is included.
+
 ### Override the model for one call
 
 Set optional `model` to a fully qualified `provider/model` identifier:

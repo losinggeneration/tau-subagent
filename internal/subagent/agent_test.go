@@ -102,3 +102,38 @@ func TestAlternativeModelsValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestBundledReadOnlyAgentProfiles(t *testing.T) {
+	dir := filepath.Join("..", "..", "examples", "agents")
+	for _, name := range []string{"planner", "reviewer", "general"} {
+		t.Run(name, func(t *testing.T) {
+			a, err := LoadAgent(dir, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.Name != name || a.Description == "" || a.Model != "zai/glm-5.3-flash" || len(a.AlternativeModels) != 3 {
+				t.Fatalf("incomplete profile: %+v", a)
+			}
+			if strings.Join(a.Tools, ",") != "read,grep,find,ls" {
+				t.Fatalf("profile exposes unexpected capabilities: %v", a.Tools)
+			}
+			if !strings.Contains(a.Prompt, "global and project instructions") {
+				t.Fatal("profile omits instruction hierarchy")
+			}
+		})
+	}
+	regs, err := NewServer(nil, dir, nil).ListRegistrations(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range regs.Tools {
+		if tool.Name == "subagent_run" {
+			continue
+		}
+		for _, name := range []string{"planner", "reviewer", "general"} {
+			if !strings.Contains(tool.Parameters["properties"], name) {
+				t.Fatalf("%s doesn't advertise %s", tool.Name, name)
+			}
+		}
+	}
+}

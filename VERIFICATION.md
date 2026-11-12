@@ -314,3 +314,18 @@ Full tests, race ×20, vet, lint and all 14 executable checks pass. The live
 observed SSE response bytes (22.54 seconds). The installed researcher default is
 now Z.ai with MiniMax-M3.1-Flash, gpt-6-luna and Claude Haiku 5.5 as alternatives.
 No claim is made that those alternatives have usable quota; Claude wasn't called.
+
+## Read-only role profiles
+
+Added planner, reviewer, and general definitions in `examples/agents/` and copied
+them into `~/.tau/agent/agents/` without replacing existing definitions. Their
+allowlists are exactly read/grep/find/ls, with Z.ai GLM-5.3-Flash and the existing
+three-provider retry shortlist. No shell-capable worker was installed.
+
+`TestBundledReadOnlyAgentProfiles` loads the actual Markdown through the production
+parser, checks capabilities/model metadata and instruction-hierarchy wording, and
+asserts both delegation registrations advertise all three profiles. Full tests,
+race ×20, vet and lint pass. Installed copies match the repository definitions.
+No additional live-provider task was launched against the user's shared run
+registry; these checks verify configuration and registration, not subjective role
+quality. Existing hosts need a plugin reload to refresh their cached schema.
