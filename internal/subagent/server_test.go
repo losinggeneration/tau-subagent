@@ -985,8 +985,11 @@ func TestDelegationDefaultsToBackgroundAndAdvertisesForeground(t *testing.T) {
 						if props["foreground"]["default"] != false || props["background"] != nil {
 							t.Fatalf("wrong mode schema: %s", reg.Parameters["properties"])
 						}
-						if !strings.Contains(fmt.Sprint(props["notify"]["description"]), "poll") {
-							t.Fatal("notification guidance missing")
+						description := fmt.Sprint(props["notify"]["description"])
+						for _, guidance := range []string{"must end your turn", "poll", "sleep"} {
+							if !strings.Contains(description, guidance) {
+								t.Fatalf("notification guidance missing %q: %s", guidance, description)
+							}
 						}
 					}
 				}

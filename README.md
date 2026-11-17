@@ -178,7 +178,9 @@ suggest switching providers. Suggestions aren't persisted or replayed after rest
 Delegation runs in the background by default, returning a stable run ID without
 waiting for the child. Set `"notify": true` when you intend to act on completion:
 Tau delivers the result and starts an idle parent turn or queues a busy-parent
-follow-up. Continue other work or end your turn instead of repeatedly polling.
+follow-up. The orchestrating agent must end its turn for completion notifications
+to be processed. Finish any independent work, then end the turn; do not keep it
+open by polling status/result or running sleep to wait.
 Notification remains opt-in; if omitted or false, retrieve the result explicitly.
 
 Set `"foreground": true` only for jobs known to finish quickly. The call waits
@@ -366,7 +368,9 @@ added.
 
 Set `"notify": true` on a default-background delegation to request one completion
 message. This conflicts with `"foreground": true`. The plugin addresses the originating parent explicitly and asks Tau to
-start an idle turn or join a busy turn as a follow-up. RPC and TUI completion
+start an idle turn or join a busy turn as a follow-up. The orchestrating agent
+must end its turn to process the notification; it should finish independent work
+and yield rather than poll or sleep while waiting. RPC and TUI completion
 rendering are verified. One-shot CLI hosts exit when their prompt finishes;
 notifications do not keep those processes alive.
 

@@ -407,3 +407,12 @@ pass. All 17 executable checks pass after rebuilding the plugin; RPC background
 launch/notification fixtures omit `foreground` to exercise the real default,
 while foreground output/progress/interrupt fixtures explicitly opt in. The
 installed extension executable is atomically replaced; reload is required.
+
+## Notification turn-yield guidance
+
+Both delegation tools now explicitly tell the orchestrator that it must end its
+turn to process completion notifications. Independent work can finish first;
+polling status/result or sleeping to keep the turn open is discouraged. This is
+a tool-instruction change, not a notification scheduling change. The schema
+regression first failed for missing turn-yield guidance on both tools. README
+instructions match. No new guarantee of model instruction compliance is implied.
