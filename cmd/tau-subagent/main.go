@@ -57,6 +57,11 @@ func run() (err error) {
 			err = errors.Join(err, cleanup())
 		}
 	}()
+	sessions, err := subagent.SessionsRoot(filepath.Dir(agentsDir))
+	if err != nil {
+		return err
+	}
+	runs.SetSessionLogs(sessions)
 	var conn *grpc.ClientConn
 	var progress func(context.Context, string, string) error
 	if socket := os.Getenv("TAU_HOST_SOCKET"); socket != "" {

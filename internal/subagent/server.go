@@ -219,6 +219,9 @@ func runResponse(run Run, includeResult bool) (*proto.ToolResult, error) {
 				response.Output += "\nRetry candidates (registry-known; credentials, quota and compatibility unverified). Submit a new call with model set to one of: " + strings.Join(run.Result.RetryModels, ", ")
 			}
 		}
+		if run.SessionLog != "" {
+			response.Output += "\nSession log: " + run.SessionLog
+		}
 	}
 	return response, nil
 }

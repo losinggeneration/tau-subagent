@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -34,6 +34,8 @@ type Run struct {
 	Result            Result `json:"result"`
 	Interrupted       bool   `json:"interrupted,omitempty"`
 	ResultUnavailable bool   `json:"result_unavailable,omitempty"`
+	SessionID         string `json:"session_id,omitempty"`
+	SessionLog        string `json:"session_log,omitempty"`
 }
 
 type runEntry struct {
@@ -68,6 +70,7 @@ type Runs struct {
 	fileLock       *flock.Flock
 	completion     func(context.Context, Run) error
 	metadataOwned  bool
+	sessionsRoot   string
 }
 
 // NewRuns restores metadata and starts a bounded background worker group.
@@ -225,6 +228,15 @@ func (r *Runs) admit(ctx context.Context, parent string, req Request, background
 	}
 	runCtx, cancel := context.WithCancel(base)
 	entry := &runEntry{Run: Run{ID: rand.Text(), Parent: parent, Agent: req.Agent.Name, State: "queued"}, ctx: runCtx, cancel: cancel, req: req}
+	if r.sessionsRoot != "" {
+		childLog, err := createLog(r.sessionsRoot, parent, entry.ID, req)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		entry.req.log = childLog
+		entry.SessionID, entry.SessionLog = childLog.id, childLog.path
+	}
 	r.entries[entry.ID] = entry
 	r.order = append(r.order, entry.ID)
 	if err := r.saveLocked(); err != nil {
@@ -251,6 +263,38 @@ func (r *Runs) SetCompletionSender(sender func(context.Context, Run) error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.completion = sender
+}
+
+// SetSessionLogs records every child as a Tau session beside its parent's under
+// root. Without it children are ephemeral.
+func (r *Runs) SetSessionLogs(root string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sessionsRoot = root
+}
+
+// recordOutcome reports log failures without changing how the run ended.
+func recordOutcome(childLog *childLog, run Run, cause error) {
+	if childLog == nil {
+		return
+	}
+	if err := childLog.finish(run, cause); err != nil {
+		log.Printf("subagent run %s: %v", run.ID, err)
+	}
+}
+
+// cancelLocked cancels unfinished work. Work no worker holds settles here.
+func (r *Runs) cancelLocked(entry *runEntry) {
+	if terminal(entry.State) {
+		return
+	}
+	entry.cancel()
+	if !entry.executing {
+		entry.State = "cancelled"
+		entry.settled = true
+		recordOutcome(entry.req.log, entry.Run, ErrCancelled)
+		entry.req = Request{}
+	}
 }
 
 // Launch returns before provider work finishes and doesn't retain the RPC context.
@@ -319,6 +363,7 @@ func (r *Runs) execute(entry *runEntry, progress Progress) {
 	if err != nil {
 		entry.Error = truncate(err.Error(), maxProgressBytes)
 	}
+	recordOutcome(req.log, entry.Run, err)
 	notify := entry.req.Notify
 	entry.cancel()
 	entry.req = Request{}
@@ -387,14 +432,7 @@ func (r *Runs) Cancel(parent, id string) (Run, error) {
 		r.mu.Unlock()
 		return Run{}, errors.New("run not found for originating session")
 	}
-	if !terminal(entry.State) {
-		entry.cancel()
-		if !entry.executing {
-			entry.State = "cancelled"
-			entry.settled = true
-			entry.req = Request{}
-		}
-	}
+	r.cancelLocked(entry)
 	if err := r.saveLocked(); err != nil {
 		r.storageErr = err
 		r.mu.Unlock()
@@ -417,13 +455,8 @@ func (r *Runs) ParentEvent(name, parent string) {
 		r.activeParent = parent
 		r.parentKnown = true
 		for _, entry := range r.entries {
-			if entry.Parent != parent && !terminal(entry.State) {
-				entry.cancel()
-				if !entry.executing {
-					entry.State = "cancelled"
-					entry.settled = true
-					entry.req = Request{}
-				}
+			if entry.Parent != parent {
+				r.cancelLocked(entry)
 			}
 		}
 	case "session_shutdown":
@@ -432,13 +465,8 @@ func (r *Runs) ParentEvent(name, parent string) {
 			r.activeParent = ""
 		}
 		for _, entry := range r.entries {
-			if entry.Parent == parent && !terminal(entry.State) {
-				entry.cancel()
-				if !entry.executing {
-					entry.State = "cancelled"
-					entry.settled = true
-					entry.req = Request{}
-				}
+			if entry.Parent == parent {
+				r.cancelLocked(entry)
 			}
 		}
 	}
@@ -453,14 +481,7 @@ func (r *Runs) Close(ctx context.Context) error {
 	r.closed = true
 	r.cancel()
 	for _, entry := range r.entries {
-		if !terminal(entry.State) {
-			entry.cancel()
-			if !entry.executing {
-				entry.State = "cancelled"
-				entry.settled = true
-				entry.req = Request{}
-			}
-		}
+		r.cancelLocked(entry)
 	}
 	foregroundIdle := r.foregroundIdle
 	r.mu.Unlock()

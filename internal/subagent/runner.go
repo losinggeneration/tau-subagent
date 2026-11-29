@@ -62,6 +62,7 @@ func NewRunner(options RuntimeOptions, limit int) (*Runner, error) {
 
 // Request is one delegated task.
 type Request struct {
+	log       *childLog // nil makes the child ephemeral
 	Notify    bool
 	onRunning func()
 	Agent     Agent
@@ -241,6 +242,10 @@ func (r *Runner) openChild(ctx context.Context, req Request) (*child, error) {
 	options.PreloadSkills = nil
 	options.Telemetry = new(false)
 	options.ArtifactLoader = emptyArtifacts{}
+	sessionID := ""
+	if req.log != nil {
+		options.SessionsDir, sessionID = req.log.dir, req.log.id
+	}
 	runtime, err := r.newRuntime(options)
 	if err != nil {
 		return nil, fmt.Errorf("create child runtime: %w", err)
@@ -262,8 +267,12 @@ func (r *Runner) openChild(ctx context.Context, req Request) (*child, error) {
 		Model: req.Agent.Model, ThinkingLevel: req.Agent.Thinking,
 		SystemPrompt: "Agent instructions:\n" + req.Agent.Prompt, AppendSystemPrompts: []string{},
 		ToolAllowlist: req.Agent.Tools, CWD: req.CWD, ValidateCWD: true,
-		NoSession: true, ApproveProjectFiles: true,
+		SessionID: sessionID, NoSession: req.log == nil, ApproveProjectFiles: true,
 	})
+	// The SDK continues without a writer if it can't load the log.
+	if err == nil && req.log != nil && !c.session.IsPersisted() {
+		err = errors.New("session log could not be opened")
+	}
 	if err != nil {
 		closeErr := c.close()
 		r.recordCleanup(closeErr)

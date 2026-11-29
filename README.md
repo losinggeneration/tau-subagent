@@ -1,7 +1,7 @@
 # Tau subagent
 
 A native Go plugin that delegates foreground and background tasks to independent Tau SDK
-sessions in goroutines. Each child has its own runtime, ephemeral conversation,
+sessions in goroutines. Each child has its own runtime, logged conversation,
 model, prompt, tool selection, working directory, and cancellation context.
 
 ## Build and load
@@ -228,15 +228,50 @@ with private file permissions. Each Tau process has its own plugin, concurrency
 limit, registry, and metadata path. Multiple Tau instances can share the same
 configuration directory without a global run lock.
 
-Tasks, prompts, outputs, usage, credentials, and provider error details aren't
-persisted. Reloaded plugin processes within the same host coordinate ownership
+This registry holds identity, lifecycle, and the child session ID and log path.
+Conversations live in the [session logs](#session-logs). Reloaded plugin processes within the same host coordinate ownership
 of that host's metadata file: a staged replacement waits without reading or
 writing the live snapshot until the old plugin shuts down. Restored unfinished
 runs are marked `cancelled` and `interrupted`; all restored results are unavailable
 because output is memory-only. A full host restart normally gets a different PID
 and a fresh registry. Old host directories aren't automatically deleted, and PID
 reuse can expose old lifecycle records, but not previous output or conversation
-history. The legacy global `subagent/runs.json` is left untouched and isn't used.
+history in the registry. The legacy global `subagent/runs.json` is left untouched and isn't used.
+
+## Session logs
+
+Every run writes a native Tau session file beside its parent's:
+
+```text
+sessions/--<parent-cwd>--/
+  <date>-<id>-<name>.jsonl                 parent
+  <parent-id>.subagents/
+    --<child-cwd>--/<date>-<id>-<agent>-<run>.jsonl
+```
+
+The child's header names the parent in `parent_session`. Run status, launch
+responses, completion messages, and `runs.json` carry `session_id` and
+`session_log`. Result output ends with a `Session log:` line.
+
+A log holds the system prompt, task, messages, tool calls with arguments, tool
+results, usage, and raw provider errors. The plugin adds a `subagent_run` entry
+(run ID, agent, model, task, tools) and a `subagent_outcome` entry (state, error,
+quota). A log with no outcome belongs to a run that's still active or whose
+plugin process died. Setup failures and queued cancellations are logged too. If
+the log can't be created, the delegation is rejected.
+
+- Read the JSONL directly, or use `tau sessions export --format json`. Tau's
+  `sessions show` and Markdown and HTML exports currently omit tool calls,
+  arguments, and error text.
+- `/tree`, resume, and `--continue` don't list children. The global
+  `tau sessions list` does, and children can be opened by ID.
+- Logs are kept as long as you keep them. Deleting or moving a parent session
+  with Tau leaves its `.subagents` directory behind.
+- A parent with no session file (`--no-session`) gets the same
+  `<parent-id>.subagents` directory under the child's project directory.
+- The sessions directory comes from `TAU_SESSION_DIR`, then `sessionDir` in user
+  settings, then `<config>/sessions`. The plugin can't see `--session-dir` or a
+  project's `sessionDir`.
 
 ## Execution behavior
 
@@ -432,7 +467,7 @@ and the foreground deadline still apply. This policy only handles structured
 quota waits; ordinary transient-error retries are unchanged. Providers that
 fail without a structured quota event cannot supply these fields.
 
-Child sessions are ephemeral. A failed run ID identifies a result, **not a
-resumable session**. After the reset, submit a new task with any required context.
-Continuing the same child would require a separate persistent-history feature;
-this plugin does not retain child conversations or issue continuation tokens.
+A failed run ID identifies a result, **not a resumable session**. Its
+[session log](#session-logs) records what happened. After the reset, submit a new
+task with any required context. This plugin doesn't continue a child
+conversation or issue continuation tokens.

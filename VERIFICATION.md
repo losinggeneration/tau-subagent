@@ -445,3 +445,24 @@ host checks, including idle notifications
 and PTY rendering. The host checks use a loopback provider without live
 credentials, a display server, or offscreen rendering. Reload the rebuilt plugin
 to activate delivery and refresh the host's cached tool schemas.
+
+## Child session logs
+
+Children are no longer ephemeral. Each run writes a Tau session file under
+`<parent-id>.subagents/` beside the parent's file, linked by `parent_session`,
+and reports `session_id` and `session_log`. This supersedes earlier statements
+that tasks and outputs aren't persisted. No Tau change is required.
+
+`log_test.go` covers placement and the parent link; recorded task, system prompt,
+tool arguments, tool error, raw provider error, and model; success, setup
+failure, running and queued cancellation; a parent with no file; unsafe parent
+IDs; identity after restart; and absence from the child cwd's resume listing.
+
+Validation passed: `go test ./...`, `go test -race -count=20 ./...`,
+`go vet ./...`, `golangci-lint run ./...`, and the executable host checks,
+including log creation for saved and unsaved parents.
+
+Current Tau (`33676cc`) has removed `tau rpc`, so the full script can't run
+against it. All checks passed against a host built from the last revision with
+`tau rpc` (`42aab30~1`); the CLI and session-log checks also passed against
+`33676cc`. RPC and TUI checks against the coordinated client weren't run.

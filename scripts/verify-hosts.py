@@ -429,6 +429,35 @@ def check_tui(command, env, cwd, provider, notify=False):
         os.close(master)
 
 
+def headers(config):
+    for path in (config / "sessions").rglob("*.jsonl"):
+        lines = path.read_text().splitlines()
+        yield path, json.loads(lines[0]), "\n".join(lines[1:])
+
+
+def check_session_logs(command, env, cwd, config):
+    # The earlier checks ran --no-session parents.
+    orphans = [path for path, header, _ in headers(config) if header.get("parent_session")]
+    assert orphans and all(path.parent.parent.name.endswith(".subagents") for path in orphans), orphans
+    print("PASS unsaved parents still get child session logs", flush=True)
+    before = {path for path, _, _ in headers(config)}
+    persisted = [arg for arg in command if arg != "--no-session"]
+    result = subprocess.run(persisted + ["--mode", "json", "FOREGROUND"], cwd=cwd, env=env, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    output = tool_result([json.loads(line) for line in result.stdout.splitlines()])["output"]
+    created = [item for item in headers(config) if item[0] not in before]
+    parents = [item for item in created if not item[1].get("parent_session")]
+    children = [item for item in created if item[1].get("parent_session")]
+    assert len(parents) == 1 and len(children) == 1, created
+    (parent_path, parent, _), (child_path, child, entries) = parents[0], children[0]
+    assert child["parent_session"] == parent["id"], (parent, child)
+    assert child_path.parent.parent == parent_path.parent / (parent["id"] + ".subagents"), (parent_path, child_path)
+    assert "Session log: " + str(child_path) in output, output
+    for want in ("READ_MARKER_OK", "CHILD_RESULT_OK", '"subagent_run"', '"subagent_outcome"', '"state":"succeeded"'):
+        assert want in entries, (want, entries)
+    print("PASS saved parent gets its child's session log beside it", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tau", type=Path, required=True)
@@ -451,6 +480,7 @@ def main():
             (config / "auth.json").write_text("{}")
             (config / "settings.json").write_text(json.dumps({"retry": {"enabled": False}, "defaultProvider": "smoke", "defaultModel": "parent"}))
             env = dict(os.environ, TAU_CONFIG_DIR=str(config), XDG_RUNTIME_DIR=str(config), TERM="xterm-256color", NO_COLOR="1")
+            env.pop("TAU_SESSION_DIR", None)
             command = [str(args.tau.resolve()), "--no-session", "--no-approve", "--no-context-files", "--no-skills", "--no-prompt-templates", "--extension", str(args.plugin.resolve()), "--model", "smoke/parent", "--tools", "subagent,subagent_run,subagent_parallel", "--system-prompt", "Use delegation tools for tasks."]
             for mode in ("text", "json"):
                 result = subprocess.run(command + ["--mode", mode, "FOREGROUND"], cwd=cwd, env=env, capture_output=True, text=True, timeout=20)
@@ -471,6 +501,7 @@ def main():
             check_busy_notifications(command, env, cwd, provider)
             check_tui(command, env, cwd, provider)
             check_tui(command, env, cwd, provider, notify=True)
+            check_session_logs(command, env, cwd, config)
             assert provider.errors.empty(), list(provider.errors.queue)
         finally:
             provider.shutdown()
