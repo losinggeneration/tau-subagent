@@ -8,7 +8,10 @@ model, prompt, tool selection, working directory, and cancellation context.
 
 Tau subagent is something I built for myself, as a plugin for tau. I'm sharing
 it because it might be useful to someone else, not because I want to run a
-project. Anyone is free to fork and modify it as they want, and the
+project. Anyone is free to fork
+(or rewrite it in Rust, after all, that's what all the cool kids are doing
+now-a-days. Who would possibly rewrite something in Go when Rust exists?)
+and modify it as they want, and the
 [Universal Permissive License](LICENSE) doesn't need my permission for
 anything. This has no desire to be a community project, so issues and pull
 requests are disabled on GitHub and I'm not looking for contributors. Don't
@@ -72,6 +75,7 @@ model: anthropic/claude-sonnet-4-6
 thinking: low
 tools: [read, grep, find, ls]
 ---
+
 Inspect the source relevant to the task. Return findings with file references.
 ```
 
@@ -106,11 +110,11 @@ The parent model can call the `subagent` tool:
 The `examples/agents/` directory contains profiles you can copy into your Tau
 configuration directory's `agents/` directory:
 
-| Profile | Use it for |
-| --- | --- |
-| `planner` | Investigate a change and return implementation steps, risks, and validation criteria |
-| `reviewer` | Inspect specified code or a supplied diff and return prioritized, actionable findings |
-| `general` | Self-contained requests, reasoning, and read-only source questions when no specialist fits |
+| Profile    | Use it for                                                                                 |
+| ---------- | ------------------------------------------------------------------------------------------ |
+| `planner`  | Investigate a change and return implementation steps, risks, and validation criteria       |
+| `reviewer` | Inspect specified code or a supplied diff and return prioritized, actionable findings      |
+| `general`  | Self-contained requests, reasoning, and read-only source questions when no specialist fits |
 
 Each profile allows only `read`, `grep`, `find`, and `ls`. They cannot run tests,
 execute shell commands, or modify files through those tools. The reviewer needs a
@@ -215,7 +219,7 @@ cached tool schemas before using the new interface.
 Use the `subagent_run` tool to inspect or cancel a run:
 
 ```json
-{"id": "RUN_ID", "action": "status"}
+{ "id": "RUN_ID", "action": "status" }
 ```
 
 Use `"action": "result"` for final output and reported usage, or `"action":
@@ -444,8 +448,12 @@ order, each containing `run` and an optional admission `error`:
 ```json
 {
   "tasks": [
-    {"agent": "researcher", "task": "Inspect configuration.", "cwd": "/project"},
-    {"agent": "researcher", "task": "Inspect tests.", "cwd": "/project"}
+    {
+      "agent": "researcher",
+      "task": "Inspect configuration.",
+      "cwd": "/project"
+    },
+    { "agent": "researcher", "task": "Inspect tests.", "cwd": "/project" }
   ],
   "notify": true
 }
