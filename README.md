@@ -4,6 +4,23 @@ A native Go plugin that delegates foreground and background tasks to independent
 sessions in goroutines. Each child has its own runtime, logged conversation,
 model, prompt, tool selection, working directory, and cancellation context.
 
+## This is a personal project
+
+Tau subagent is something I built for myself, as a plugin for tau. I'm sharing
+it because it might be useful to someone else, not because I want to run a
+project. Anyone is free to fork and modify it as they want, and the
+[Universal Permissive License](LICENSE) doesn't need my permission for
+anything. This has no desire to be a community project, so issues and pull
+requests are disabled on GitHub and I'm not looking for contributors. Don't
+expect this repo to merge your work or take your direction. Features exist
+because I want them, and I fix bugs when they annoy me.
+
+The design follows my needs and tau's, not contributions or feature requests,
+and it may change without notice as tau's SDK and plugin interface evolve. If
+you need something stable and supported, fork and maintain your own line.
+
+If that works for you, read on.
+
 ## Build and load
 
 Use Go 1.26.6 or later. Keep the Tau checkout at `../tau`; the `go.mod`
