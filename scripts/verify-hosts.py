@@ -31,6 +31,9 @@ class Provider(http.server.ThreadingHTTPServer):
         self.errors = queue.Queue()
         self.notify_gate = False
         self.notify_release = threading.Event()
+        self.busy_entered = threading.Event()
+        self.busy_release = threading.Event()
+        self.busy_run_id = None
         self.tui_gate = False
         self.tui_entered = threading.Event()
         self.tui_release = threading.Event()
@@ -84,6 +87,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.tool("read", {"path": str(self.server.cwd / "marker.txt")})
             elif task.startswith("Subagent completion:"):
                 self.text("AUTO_COMPLETION_ACK")
+            elif task == "NOTIFY_BUSY" and len(tools) == 1:
+                self.server.busy_entered.set()
+                assert self.server.busy_release.wait(15), "busy parent was not released"
+                self.tool("subagent_run", {"id": self.server.busy_run_id, "action": "status"})
             elif tools:
                 self.text("PARENT_DONE " + str(tools[-1]["content"]))
             elif task == "PARALLEL":
@@ -93,9 +100,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.tool("subagent_run", {"id": run_id, "action": action.lower()})
             else:
                 arguments = {"agent": "worker", "task": "BLOCK" if task in ("LAUNCH", "FOREGROUND_BLOCK") else "inspect", "cwd": str(self.server.cwd)}
-                if task not in ("LAUNCH", "BACKGROUND_FINISH", "NOTIFY"):
+                if task not in ("LAUNCH", "BACKGROUND_FINISH", "NOTIFY", "NOTIFY_BUSY"):
                     arguments["foreground"] = True
-                if task == "NOTIFY":
+                if task in ("NOTIFY", "NOTIFY_BUSY"):
                     arguments["notify"] = True
                 self.tool("subagent", arguments)
         except (BrokenPipeError, ConnectionResetError):
@@ -318,6 +325,50 @@ def check_notifications(command, env, cwd, provider):
         provider.notify_gate = False
 
 
+def check_busy_notifications(command, env, cwd, provider):
+    provider.notify_gate = True
+    provider.notify_release.clear()
+    provider.busy_entered.clear()
+    provider.busy_release.clear()
+    rpc = RPC(command, env, cwd)
+    try:
+        rpc.send("send_message", {"text": "NOTIFY_BUSY"})
+        frames = []
+        while True:
+            frame = rpc.next()
+            frames.append(frame)
+            if frame.get("type") == "tool_result":
+                provider.busy_run_id = json.loads(tool_result(frames)["output"])["id"]
+                break
+        wait(provider.busy_entered, "parent did not continue working after delegation")
+        provider.notify_release.set()
+        deadline = time.monotonic() + 10
+        while True:
+            state = rpc.command("get_state")
+            if sum(state["queue"].values()):
+                assert state["queue"] == {"steering": 1, "follow_up": 0}, state
+                break
+            assert time.monotonic() < deadline, "completion was not queued while parent was busy"
+            time.sleep(0.01)
+        provider.busy_release.set()
+        while True:
+            frame = rpc.next()
+            frames.append(frame)
+            if frame.get("type") == "session_end":
+                break
+        notices = [f for f in frames if f.get("type") == "message_end" and f.get("role") == "custom"]
+        assert len(notices) == 1 and provider.busy_run_id in json.dumps(notices[0]), frames
+        assert "AUTO_COMPLETION_ACK" in json.dumps(frames), frames
+        assert "PARENT_DONE" not in json.dumps(frames), "parent finished its own work before processing completion"
+        assert "CHILD_RESULT_OK" in tool_result(rpc.prompt("RESULT " + provider.busy_run_id))["output"]
+        print("PASS RPC completion steers working parent before it finishes; exactly one notice and retrievable result", flush=True)
+    finally:
+        provider.busy_release.set()
+        provider.notify_release.set()
+        rpc.close()
+        provider.notify_gate = False
+
+
 def check_tui(command, env, cwd, provider, notify=False):
     provider.tui_gate = not notify
     provider.notify_gate = notify
@@ -417,6 +468,7 @@ def main():
             check_rpc(command, env, cwd, provider, config)
             check_independent_hosts(command, env, cwd, config)
             check_notifications(command, env, cwd, provider)
+            check_busy_notifications(command, env, cwd, provider)
             check_tui(command, env, cwd, provider)
             check_tui(command, env, cwd, provider, notify=True)
             assert provider.errors.empty(), list(provider.errors.queue)

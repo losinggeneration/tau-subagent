@@ -416,3 +416,32 @@ polling status/result or sleeping to keep the turn open is discouraged. This is
 a tool-instruction change, not a notification scheduling change. The schema
 regression first failed for missing turn-yield guidance on both tools. README
 instructions match. No new guarantee of model instruction compliance is implied.
+
+
+## Steering completion delivery
+
+This change supersedes the notification turn-yield guidance above. Completion
+messages use session-addressed `DeliverAs: "steer"` with `TriggerTurn: true`.
+Idle parents still start a turn. Working parents receive the result at the next
+agent-loop boundary without ending their tool-driven run. In-flight model
+responses and tool batches aren't interrupted.
+
+Both tool schemas and the README describe steering and no longer require the
+parent to end its turn. Guidance recommends independent work without duplicating
+the delegated task, then reviewing completions before starting additional work.
+
+The schema regression failed against the old turn-yield instructions. The added
+`check_busy_notifications` executable regression held a parent provider response
+open while releasing the child. Against the old plugin, it failed because host
+state reported `follow_up: 1` and `steering: 0`. With steering delivery, it verifies
+`steering: 1` and `follow_up: 0`, releases the parent, and checks that the next
+response acknowledges the completion instead of finishing the parent's original
+work. Exactly one custom notice arrives, and explicit result retrieval remains
+available.
+
+Validation passed: `go test ./...`, `go test -race -count=20 ./...`,
+`go vet ./...`, `golangci-lint run ./...` (zero issues), and all 18 executable
+host checks, including idle notifications
+and PTY rendering. The host checks use a loopback provider without live
+credentials, a display server, or offscreen rendering. Reload the rebuilt plugin
+to activate delivery and refresh the host's cached tool schemas.

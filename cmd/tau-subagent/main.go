@@ -93,7 +93,7 @@ func run() (err error) {
 				return fmt.Errorf("encode completion message: %w", err)
 			}
 			ctx = metadata.AppendToOutgoingContext(ctx, "tau-plugin-name", identity)
-			delivered, err := host.SessionSendCustomMessageToSession(ctx, &proto.SessionSendCustomMessageRequest{SessionId: run.Parent, MessageJson: string(message), TriggerTurn: new(true), DeliverAs: "followUp"})
+			delivered, err := host.SessionSendCustomMessageToSession(ctx, &proto.SessionSendCustomMessageRequest{SessionId: run.Parent, MessageJson: string(message), TriggerTurn: new(true), DeliverAs: "steer"})
 			if err != nil {
 				return fmt.Errorf("deliver completion: %w", err)
 			}

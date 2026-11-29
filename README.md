@@ -177,10 +177,11 @@ suggest switching providers. Suggestions aren't persisted or replayed after rest
 
 Delegation runs in the background by default, returning a stable run ID without
 waiting for the child. Set `"notify": true` when you intend to act on completion:
-Tau delivers the result and starts an idle parent turn or queues a busy-parent
-follow-up. The orchestrating agent must end its turn for completion notifications
-to be processed. Finish any independent work, then end the turn; do not keep it
-open by polling status/result or running sleep to wait.
+Tau delivers the result and starts an idle parent turn or queues steering for a
+working parent at the next agent-loop boundary. The parent doesn't need to end
+its turn to receive the result. Continue independent work without duplicating the
+delegated task, and review completions before starting more work. Don't poll
+status/result or run sleep to wait.
 Notification remains opt-in; if omitted or false, retrieve the result explicitly.
 
 Set `"foreground": true` only for jobs known to finish quickly. The call waits
@@ -367,12 +368,13 @@ added.
 ## Completion notifications
 
 Set `"notify": true` on a default-background delegation to request one completion
-message. This conflicts with `"foreground": true`. The plugin addresses the originating parent explicitly and asks Tau to
-start an idle turn or join a busy turn as a follow-up. The orchestrating agent
-must end its turn to process the notification; it should finish independent work
-and yield rather than poll or sleep while waiting. RPC and TUI completion
-rendering are verified. One-shot CLI hosts exit when their prompt finishes;
-notifications do not keep those processes alive.
+message. This conflicts with `"foreground": true`. The plugin addresses the
+originating parent explicitly and asks Tau to start an idle turn or steer a working parent at the next agent-loop boundary,
+before its next model response. Steering doesn't interrupt an in-flight model
+response or tool batch, and the parent doesn't need to end its turn first.
+Review completions before starting additional work and adjust the plan as needed.
+RPC and TUI completion rendering are verified. One-shot CLI hosts exit when their
+prompt finishes; notifications do not keep those processes alive.
 
 Delivery is attempted once with a five-second deadline, without retries.
 `delivery` is `sending`, `delivered`, or `failed` in run status. `delivered` means
