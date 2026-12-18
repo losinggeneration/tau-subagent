@@ -619,14 +619,34 @@ func TestShutdownJoinsPendingCompletion(t *testing.T) {
 	}
 }
 
+func TestPIDNamespaceMatchesProcLink(t *testing.T) {
+	link, err := os.Readlink("/proc/self/ns/pid")
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("no pid namespaces on this system")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns, err := PIDNamespace()
+	if err != nil || ns == "" || "pid:["+ns+"]" != link {
+		t.Fatalf("PIDNamespace() = %q, %v; link %q", ns, err, link)
+	}
+	if MetadataPath("cfg", ns, 2) == MetadataPath("cfg", "", 2) {
+		t.Fatal("namespace missing from metadata path")
+	}
+}
+
 func TestIndependentHostsShareConfigurationWithoutRegistryContention(t *testing.T) {
 	p := fixture(t, func(context.Context, *ai.Model, *ai.Context, ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
 		return textMessage("host-local result"), nil
 	})
 	config := t.TempDir()
-	first := testRuns(t, fixtureRunner(t, p, 1), MetadataPath(config, 101))
-	second := testRuns(t, fixtureRunner(t, p, 1), MetadataPath(config, 202))
-	for _, registry := range []*Runs{first, second} {
+	first := testRuns(t, fixtureRunner(t, p, 1), MetadataPath(config, "", 101))
+	second := testRuns(t, fixtureRunner(t, p, 1), MetadataPath(config, "", 202))
+	// Sandboxed hosts each run as PID 2 inside their own PID namespace.
+	third := testRuns(t, fixtureRunner(t, p, 1), MetadataPath(config, "4026532101", 2))
+	fourth := testRuns(t, fixtureRunner(t, p, 1), MetadataPath(config, "4026532202", 2))
+	for _, registry := range []*Runs{first, second, third, fourth} {
 		run, err := registry.Foreground(deadline(t), "parent", fixtureRequest(t), nil)
 		if err != nil || run.State != "succeeded" {
 			t.Fatalf("independent host blocked: %+v %v", run, err)

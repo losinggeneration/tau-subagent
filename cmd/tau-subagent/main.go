@@ -44,7 +44,11 @@ func run() (err error) {
 	if err != nil {
 		return errors.Join(err, cleanup())
 	}
-	runs, err := subagent.NewRuns(runner, subagent.MetadataPath(filepath.Dir(agentsDir), os.Getppid()))
+	pidNamespace, err := subagent.PIDNamespace()
+	if err != nil {
+		return errors.Join(err, cleanup())
+	}
+	runs, err := subagent.NewRuns(runner, subagent.MetadataPath(filepath.Dir(agentsDir), pidNamespace, os.Getppid()))
 	if err != nil {
 		return errors.Join(err, cleanup())
 	}

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -564,8 +565,32 @@ func (r *Runs) restore() error {
 }
 
 // MetadataPath scopes lifecycle metadata to the Tau process spawning the plugin.
-// Reloaded plugins share a parent PID; independent Tau processes never share a lock.
+// Reloaded plugins share a parent PID and PID namespace. Sandboxed hosts each
+// run under the same PID in their own namespace, so pidNamespace keeps them
+// apart; it is empty where namespaces don't exist.
 // A full host restart does not recover a previous host's run registry.
-func MetadataPath(config string, hostPID int) string {
-	return filepath.Join(config, "subagent", fmt.Sprintf("host-%d", hostPID), "runs.json")
+func MetadataPath(config, pidNamespace string, hostPID int) string {
+	host := fmt.Sprintf("host-%d", hostPID)
+	if pidNamespace != "" {
+		host = fmt.Sprintf("host-%s-%d", pidNamespace, hostPID)
+	}
+	return filepath.Join(config, "subagent", host, "runs.json")
+}
+
+// PIDNamespace identifies the caller's PID namespace by inode, or returns
+// an empty string on systems without /proc/self/ns/pid.
+func PIDNamespace() (string, error) {
+	link, err := os.Readlink("/proc/self/ns/pid")
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read pid namespace: %w", err)
+	}
+	inode, hasPrefix := strings.CutPrefix(link, "pid:[")
+	inode, hasSuffix := strings.CutSuffix(inode, "]")
+	if !hasPrefix || !hasSuffix || inode == "" {
+		return "", fmt.Errorf("unexpected pid namespace link %q", link)
+	}
+	return inode, nil
 }
