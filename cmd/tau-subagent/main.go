@@ -17,8 +17,10 @@ import (
 	"github.com/losinggeneration/tau-subagent/internal/subagent"
 	"github.com/losinggeneration/tau/agent/plugins/proto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 type nativePlugin struct {
@@ -77,7 +79,7 @@ func run() (err error) {
 		host := proto.NewHostClient(conn)
 		identity := os.Getenv("TAU_PLUGIN_NAME")
 		statusCtx, stopStatus := context.WithCancel(context.Background())
-		statusDone := make(chan error, 1)
+		statusDone := make(chan error, 2)
 		go func() {
 			statusDone <- runs.ReportStatus(statusCtx, func(ctx context.Context, message string) error {
 				ctx = metadata.AppendToOutgoingContext(ctx, "tau-plugin-name", identity)
@@ -85,10 +87,22 @@ func run() (err error) {
 				return err
 			})
 		}()
+		go func() {
+			statusDone <- runs.ReportPendingTurn(statusCtx, func(ctx context.Context, session, reason string) error {
+				ctx = metadata.AppendToOutgoingContext(ctx, "tau-plugin-name", identity)
+				_, err := host.SessionSetPendingTurn(ctx, &proto.SessionSetPendingTurnRequest{SessionId: session, Key: "completions", Reason: reason})
+				if status.Code(err) == codes.Unimplemented {
+					return nil // An older Tau shows the parent as awaiting the user.
+				}
+				return err
+			})
+		}()
 		defer func() {
 			stopStatus()
-			if statusErr := <-statusDone; statusErr != nil {
-				log.Printf("subagent status delivery: %v", statusErr)
+			for range cap(statusDone) {
+				if statusErr := <-statusDone; statusErr != nil {
+					log.Printf("subagent status delivery: %v", statusErr)
+				}
 			}
 		}()
 

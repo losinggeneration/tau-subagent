@@ -196,3 +196,109 @@ func TestStatusRetriesDeliveryAndObservesParentSwitch(t *testing.T) {
 		t.Fatalf("delivery error was lost: %v", err)
 	}
 }
+
+func TestPendingTurnLastsUntilCompletionIsDelivered(t *testing.T) {
+	release := make(chan struct{})
+	p := fixture(t, func(ctx context.Context, _ *ai.Model, _ *ai.Context, _ ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		select {
+		case <-release:
+			return textMessage("done"), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	runs := testRuns(t, fixtureRunner(t, p, 2), "")
+	delivering, delivered := make(chan struct{}), make(chan struct{})
+	runs.SetCompletionSender(func(ctx context.Context, _ Run) error {
+		close(delivering)
+		select {
+		case <-delivered:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	ctx := deadline(t)
+	want := func(reason string) {
+		t.Helper()
+		if got := runs.pendingTurn(); got != (report{session: "parent", message: reason}) {
+			t.Fatalf("pending turn = %+v, want %q", got, reason)
+		}
+	}
+	req := fixtureRequest(t)
+	if _, err := runs.Launch(ctx, "parent", req); err != nil {
+		t.Fatal(err)
+	}
+	want("") // Nothing resumes the parent without notify.
+	req.Notify = true
+	if _, err := runs.Launch(ctx, "parent", req); err != nil {
+		t.Fatal(err)
+	}
+	want("1 subagent")
+	cancelled, err := runs.Launch(ctx, "parent", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want("2 subagents")
+	if _, err := runs.Cancel("parent", cancelled.ID); err != nil {
+		t.Fatal(err)
+	}
+	want("1 subagent")
+	close(release)
+	select {
+	case <-delivering:
+	case <-ctx.Done():
+		t.Fatal("completion wasn't sent")
+	}
+	want("1 subagent")
+	close(delivered)
+	for runs.pendingTurn().message != "" {
+		select {
+		case <-ctx.Done():
+			t.Fatal("pending turn outlived delivery")
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func TestPendingTurnClearsPreviousParent(t *testing.T) {
+	p := fixture(t, func(ctx context.Context, _ *ai.Model, _ *ai.Context, _ ai.SimpleStreamOptions) (*ai.AssistantMessage, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	runs := testRuns(t, fixtureRunner(t, p, 1), "")
+	req := fixtureRequest(t)
+	req.Notify = true
+	if _, err := runs.Launch(deadline(t), "origin", req); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(deadline(t))
+	defer cancel()
+	sent := make(chan report, 8)
+	done := make(chan error, 1)
+	go func() {
+		done <- runs.ReportPendingTurn(ctx, func(_ context.Context, session, reason string) error {
+			sent <- report{session: session, message: reason}
+			return nil
+		})
+	}()
+	want := func(value report) {
+		t.Helper()
+		select {
+		case got := <-sent:
+			if got != value {
+				t.Fatalf("sent %+v, want %+v", got, value)
+			}
+		case <-ctx.Done():
+			t.Fatalf("missing %+v", value)
+		}
+	}
+	want(report{session: "origin", message: "1 subagent"})
+	runs.ParentEvent("session_start", "replacement")
+	want(report{session: "origin"})
+	want(report{session: "replacement"})
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
